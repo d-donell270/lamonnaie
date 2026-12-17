@@ -249,3 +249,16 @@ input[type="date"].input { font-size: 16px; }
 .pill { font-size: 12px; font-weight: 600; padding: 3px 8px; border-radius: 999px; background: var(--soft); color: var(--sub); white-space: nowrap; }
 .sheet > *, .screen > * { flex-shrink: 0; }
 .num { white-space: nowrap; }
+.btable.chk { grid-template-columns: 30px minmax(0, 1.6fr) repeat(3, minmax(0, 1fr)); }
+.btable .sub-row { text-align: left; }
+.paid-check { width: 26px; height: 26px; border-radius: 13px; border: 2px solid var(--chip-border); background: transparent; display: flex; align-items: center; justify-content: center; padding: 0; transition: background .2s, border-color .2s, transform .15s; position: relative; }
+.paid-check::before { content: ""; position: absolute; inset: -9px; }
+.paid-check:active { transform: scale(.9); }
+.paid-check.on { background: #34C759; border-color: #34C759; animation: pop-check .3s cubic-bezier(.2,.9,.3,1.3); }
+@keyframes pop-check { from { transform: scale(.6); } to { transform: scale(1); } }
+/* iPhone draws date boxes wider and centered: make them match the other fields */
+input[type="date"] { -webkit-appearance: none; appearance: none; display: block; min-width: 0; max-width: 100%; text-align: left; line-height: 48px; }
+input[type="date"].input { width: 100%; }
+input[type="date"]::-webkit-date-and-time-value { text-align: left; margin: 0; }
+input[type="date"]::-webkit-calendar-picker-indicator { opacity: .6; }
+.list-row input[type="date"] { width: auto; line-height: 38px; }

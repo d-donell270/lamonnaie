@@ -3,7 +3,7 @@
 'use strict';
 
 const STORE_KEY = 'lamonnaie.v1';
-const VERSION = '1.0';
+const VERSION = '1.1';
 const LOCK_AFTER_MS = 60 * 1000;
 
 /* ---------- helpers ---------- */
@@ -66,7 +66,7 @@ function freshState() {
   const S0 = {
     v: 2, setupDone: false, createdAt: today(),
     profile: { name: '' }, sec: null, faceId: null, theme: 'system',
-    pay: { amount: 0, anchor: '', posted: [] },
+    pay: { usual: 0, anchor: '', posted: [], weekStart: 0 },
     cats: DEFAULT_CATS.map(([name, color, subs, on]) => ({ id: uid(), name, color, on, custom: false,
       subs: subs.map((s) => ({ id: uid(), name: s, on: true, budget: 0, custom: false })) })),
     txns: [], adj: {}
@@ -93,7 +93,14 @@ function migrate(s) {
   if (!s.closes) s.closes = {};
   if (!('lastBackup' in s)) s.lastBackup = null;
   if (!s.adj) s.adj = {};
-  s.v = 2;
+  if (s.pay) {
+    if (s.pay.usual === undefined) s.pay.usual = s.pay.amount || 0;
+    delete s.pay.amount;
+    if (s.pay.weekStart === undefined) s.pay.weekStart = 0;
+    if (!s.pay.posted) s.pay.posted = [];
+  }
+  for (const t of s.txns || []) if (t.type === 'income' && t.source === 'Paycheck' && !t.payday) { t.payday = t.date; t.extra = t.extra || 0; }
+  s.v = 3;
   return s;
 }
 
@@ -117,6 +124,7 @@ const activeCats = () => S.cats.filter((c) => c.on);
 const subBudget = (sub, m) => sub.budget + ((S.adj[m] && S.adj[m][sub.id]) || 0);
 const spentIn = (m, pred) => S.txns.reduce((t, x) => (x.type === 'expense' && monthOf(x.date) === m && pred(x) ? t + x.amount : t), 0);
 const incomeIn = (m) => S.txns.reduce((t, x) => (x.type === 'income' && monthOf(x.date) === m ? t + x.amount : t), 0);
+const paidTxn = (subId, m) => S.txns.find((x) => x.type === 'expense' && x.subId === subId && x.paid && monthOf(x.date) === m);
 const budgetTotal = () => activeCats().reduce((t, c) => t + c.subs.filter((s) => s.on).reduce((a, s) => a + s.budget, 0), 0);
 function catSummary(cat, m) {
   const subs = cat.subs.filter((s) => (cat.on && s.on) || spentIn(m, (x) => x.subId === s.id) > 0);
@@ -150,21 +158,68 @@ function paydaysBetween(fromYmd, toYmd) {
 function nextPayday() {
   if (!S.pay.anchor) return null;
   const d = parseYmd(S.pay.anchor); const t = parseYmd(today());
-  while (d < t) d.setDate(d.getDate() + 14);
+  while (d < t || S.pay.posted.includes(ymd(d))) d.setDate(d.getDate() + 14);
   return ymd(d);
 }
-function postPaychecks() {
-  if (!S.pay.amount || !S.pay.anchor) return 0;
-  let n = 0;
-  for (const day of paydaysBetween(S.pay.anchor, today())) {
-    if (S.pay.posted.includes(day)) continue;
-    S.pay.posted.push(day);
-    S.txns.push({ id: uid(), type: 'income', amount: S.pay.amount, source: 'Paycheck', date: day, note: 'Automatic', auto: true, at: Date.now() });
-    n++;
-  }
-  if (n) save();
-  return n;
+function lastPayday() { const days = paydaysBetween(S.pay.anchor, today()); return days.length ? days[days.length - 1] : S.pay.anchor; }
+/* paydays that have arrived but haven't been entered yet (oldest first) */
+function pendingPaydays() {
+  if (!S.pay.anchor) return [];
+  return paydaysBetween(S.pay.anchor, today()).filter((d) => !S.pay.posted.includes(d));
 }
+/* A paycheck covers the week before payday plus payday's own week: Monday to Friday, 10 workdays. */
+function payPeriod(payday) {
+  const p = parseYmd(payday); const mon = new Date(p); mon.setDate(p.getDate() - ((p.getDay() + 6) % 7));
+  const start = new Date(mon); start.setDate(mon.getDate() - 7);
+  const end = new Date(mon); end.setDate(mon.getDate() + 4);
+  return { start: ymd(start), end: ymd(end) };
+}
+/* split a paycheck by day across the months its period touches; backpay/extra counts fully in the payday's month */
+function paySplit(t) {
+  const per = payPeriod(t.payday || t.date); const days = {};
+  const d = parseYmd(per.start); const end = parseYmd(per.end);
+  let work = 0;
+  while (d <= end) { const wd = d.getDay(); if (wd !== 0 && wd !== 6) { const m = monthOf(ymd(d)); days[m] = (days[m] || 0) + 1; work++; } d.setDate(d.getDate() + 1); }
+  const months = Object.keys(days).sort(); const out = {}; let used = 0;
+  months.forEach((m, i) => { const part = i === months.length - 1 ? t.amount - used : Math.round(t.amount * days[m] / work); out[m] = part; used += part; });
+  const pm = monthOf(t.payday || t.date); if (t.extra) out[pm] = (out[pm] || 0) + t.extra;
+  return { out, days, period: per };
+}
+const isPaycheck = (t) => t.type === 'income' && t.source === 'Paycheck' && t.payday;
+const paycheckTotal = (t) => t.amount + (t.extra || 0);
+/* money received so far that belongs to month m */
+function earnedIn(m) {
+  let total = 0;
+  for (const t of S.txns) {
+    if (t.type !== 'income') continue;
+    if (isPaycheck(t)) total += paySplit(t).out[m] || 0;
+    else if (monthOf(t.date) === m) total += t.amount;
+  }
+  return total;
+}
+/* parts of paychecks already received that belong to the month after m */
+function heldFor(m) {
+  const next = shiftMonth(m, 1); const list = [];
+  for (const t of S.txns) if (isPaycheck(t) && monthOf(t.payday) <= m) { const v = paySplit(t).out[next]; if (v) list.push({ t, amount: v }); }
+  return { next, list, total: list.reduce((a, x) => a + x.amount, 0) };
+}
+function lastPaycheckAmount() { const p = S.txns.filter(isPaycheck).sort((a, b) => (a.payday < b.payday ? 1 : -1))[0]; return p ? p.amount : S.pay.usual || 0; }
+function recordPaycheck(payday, amount, extra, editId) {
+  if (editId) { const t = S.txns.find((x) => x.id === editId); if (t) Object.assign(t, { amount, extra }); }
+  else {
+    S.txns = S.txns.filter((x) => !(isPaycheck(x) && x.payday === payday));
+    S.txns.push({ id: uid(), type: 'income', source: 'Paycheck', payday, date: payday, amount, extra, note: '', at: Date.now() });
+  }
+  if (!S.pay.posted.includes(payday)) S.pay.posted.push(payday);
+  if (amount) S.pay.usual = amount;
+  save();
+}
+let paydaySnoozed = false;
+function promptPayday() {
+  const p = pendingPaydays(); if (!p.length || paydaySnoozed || ui.sheet || ui.close) return;
+  openSheet('payday', { payday: p[0], editId: null });
+}
+const recentWednesdays = (n = 3) => { const out = []; const d = new Date(); while (d.getDay() !== 3) d.setDate(d.getDate() - 1); for (let i = 0; i < n; i++) { out.push(ymd(d)); d.setDate(d.getDate() - 7); } return out; };
 
 /* ---------- month-end close-out ---------- */
 function dueMonth() {
@@ -379,9 +434,8 @@ async function lockKey(v) {
 }
 function unlock() {
   ui.unlocked = true; ui.pin = ''; ui.pinBad = false; ui.pinFails = 0;
-  const n = postPaychecks();
   render(); window.scrollTo(0, 0);
-  if (n) toast(`${n === 1 ? 'Paycheck' : n + ' paychecks'} added: ${money(S.pay.amount * n, { sign: true })}`);
+  setTimeout(promptPayday, 450);
 }
 let faceBusy = false;
 async function faceUnlock() {
@@ -427,13 +481,20 @@ function renderSetup() {
     ${faceOk ? `<button class="btn" data-act="setup-faceid">Turn on Face ID</button>` : ''}
     <button class="link-btn" data-act="setup-next" style="align-self:center">${faceOk ? 'Not now' : 'Continue'}</button>`;
   } else if (step === 4) {
-    const lastWed = (() => { const d = new Date(); while (d.getDay() !== 3) d.setDate(d.getDate() - 1); return ymd(d); })();
+    const weds = recentWednesdays(3); const sel = st.payday || weds[0]; const other = !weds.includes(sel);
+    const label = (d, i) => (i === 0 && d === today() ? 'Today' : i === 0 ? 'This week' : i === 1 ? 'Last week' : '2 weeks ago');
     body = `<h1 class="title rise">Your paycheck</h1>
-      <p class="sub rise" style="font-size:15px">It’s added as income automatically every other Wednesday.</p>
+      <p class="sub rise" style="font-size:15px">You’re paid every other Wednesday. The app will ask how much each payday, since it can change.</p>
+      <div class="card rise" style="display:flex;flex-direction:column;gap:12px">
+        <p class="field" style="margin:0">When was your most recent payday?</p>
+        <div class="grid3">${weds.map((d, i) => `<button class="chip ${d === sel ? 'on' : ''}" data-act="setup-payday" data-id="${d}" style="flex-direction:column;justify-content:center;gap:0;height:58px;border-radius:14px"><span style="font-size:15px;font-weight:600">${parseYmd(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</span><span style="font-size:12px;opacity:.85">${label(d, i)}</span></button>`).join('')}</div>
+        <button class="link-btn" data-act="setup-payday-other" style="align-self:flex-start;padding:0;font-size:15px">${other ? 'Payday: ' + niceDate(sel) + ' · change' : 'Other date…'}</button>
+        ${st.otherOpen ? `<input class="input" type="date" id="f-anchor" value="${esc(sel)}" data-in="setup-anchor">` : ''}
+      </div>
       <div class="card rise" style="display:flex;flex-direction:column;gap:14px">
-        <label class="field">Take-home amount${moneyField('id="f-pay"', S.pay.amount)}</label>
-        <label class="field">Date of one recent payday<input class="input" id="f-anchor" type="date" value="${esc(S.pay.anchor || lastWed)}"></label>
-        <p class="small sub">Pick a real payday so the app can count every other Wednesday from it.</p>
+        <label class="field">How much was that paycheck?${moneyField('id="f-pay"', st.payAmt || 0)}</label>
+        <label class="field">Any backpay or bonus in it? (optional)${moneyField('id="f-extra"', st.payExtra || 0)}</label>
+        <p class="small sub">Backpay or a bonus counts fully in the month you get it. The regular amount is split across the 10 workdays it covers (Mon–Fri of payday’s week and the week before).</p>
       </div>
       <div style="flex:1"></div>
       <button class="btn" data-act="setup-pay">Continue</button>
@@ -458,11 +519,15 @@ function renderSetup() {
     body = `<div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:14px">
       <div style="width:84px;height:84px;border-radius:42px;background:#34C759;display:flex;align-items:center;justify-content:center;box-shadow:0 12px 28px rgba(52,199,89,.35)" class="rise">${I.check}</div>
       <h1 class="title rise">You’re all set${S.profile.name ? ', ' + esc(S.profile.name) : ''}</h1>
-      <p class="sub rise" style="font-size:15px;max-width:320px;line-height:1.5">Monthly budget: <b class="num">${money(m.budget)}</b>${S.pay.amount ? `<br>Paycheck: <b class="num">${money(S.pay.amount)}</b> every other Wednesday` : ''}<br>Savings: <b class="num">${money(allTotal())}</b></p>
+      <p class="sub rise" style="font-size:15px;max-width:320px;line-height:1.5">Monthly budget: <b class="num">${money(m.budget)}</b>${S.pay.anchor ? `<br>Paydays: every other Wednesday` : ''}<br>Savings: <b class="num">${money(allTotal())}</b></p>
     </div>
     <button class="btn" data-act="setup-finish">Open LaMonnaie</button>`;
   }
   return `<div class="screen plain">${bar}${back}${body}</div>`;
+}
+function keepSetupPay() {
+  const st = ui.setup; const a = $('#f-pay'), e = $('#f-extra'), d = $('#f-anchor');
+  if (a) st.payAmt = toCents(a.value); if (e) st.payExtra = toCents(e.value); if (d && d.value) st.payday = d.value;
 }
 function savingsStartEditor() {
   return `<div class="card tight">
@@ -531,13 +596,13 @@ function txnRow(x) {
   if (x.type === 'income') {
     return `<button class="list-row" data-act="edit" data-id="${x.id}" style="padding-left:0;padding-right:0">
       <span class="txn-icon" style="color:var(--green)">$</span>
-      <span class="grow"><span style="display:block;font-size:15px;font-weight:500">${esc(x.note && !x.auto ? x.note : x.source)}</span><span class="small sub">Income · ${niceDate(x.date)}</span></span>
-      <span class="num" style="font-weight:600;color:var(--green)">${money(x.amount, { sign: true })}</span></button>`;
+      <span class="grow"><span style="display:block;font-size:15px;font-weight:500">${esc(x.note || x.source)}</span><span class="small sub">Income · ${niceDate(x.date)}${x.extra ? ' · incl. ' + money(x.extra) + ' extra' : ''}</span></span>
+      <span class="num" style="font-weight:600;color:var(--green)">${money(isPaycheck(x) ? paycheckTotal(x) : x.amount, { sign: true })}</span></button>`;
   }
   const c = catById(x.catId), s = subById(c, x.subId);
   return `<button class="list-row" data-act="edit" data-id="${x.id}" style="padding-left:0;padding-right:0">
     <span class="txn-icon" style="color:${c ? c.color : 'var(--sub)'}">${esc((c ? c.name : '?').charAt(0))}</span>
-    <span class="grow"><span style="display:block;font-size:15px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.note || (s ? s.name : 'Expense'))}</span><span class="small sub">${esc(c ? c.name : 'Deleted')}${s ? ' · ' + esc(s.name) : ''} · ${niceDate(x.date)}</span></span>
+    <span class="grow"><span style="display:block;font-size:15px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.note || (s ? s.name : 'Expense'))}${x.paid ? ' <span class="pill" style="color:var(--green)">Paid</span>' : ''}</span><span class="small sub">${esc(c ? c.name : 'Deleted')}${s ? ' · ' + esc(s.name) : ''} · ${niceDate(x.date)}</span></span>
     <span class="num" style="font-weight:600">${money(-x.amount)}</span></button>`;
 }
 const sortTxns = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.at || 0) - (a.at || 0));
@@ -545,7 +610,8 @@ const sortTxns = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.at |
 function renderHome() {
   const m = monthOf(today()); const sum = monthSummary(m);
   const pct = sum.budget ? Math.min(100, Math.round(sum.spent / sum.budget * 100)) : 0;
-  const np = nextPayday(); const due = dueMonth();
+  const np = nextPayday(); const due = dueMonth(); const pending = pendingPaydays();
+  const earned = earnedIn(m); const have = earned - sum.spent; const held = heldFor(m);
   const recent = S.txns.slice().sort(sortTxns).slice(0, 8);
   const hour = new Date().getHours();
   const hello = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
@@ -553,18 +619,26 @@ function renderHome() {
   return `<main class="screen">
     <div class="rise"><p class="eyebrow">${esc(hello)}${S.profile.name ? ', ' + esc(S.profile.name) : ''}</p><h1 class="title">${monthName(m)}</h1></div>
     <section class="card rise">
-      <p class="sub">Left to spend this month</p>
-      <p class="big num" style="margin:4px 0 14px;color:${sum.left < 0 ? 'var(--red)' : 'inherit'}" data-count="${sum.left}">${money(sum.left)}</p>
-      <div class="bar thick"><span class="bar-fill" style="width:${pct}%;background:${sum.left < 0 ? 'var(--red)' : 'var(--accent)'}"></span></div>
-      <div class="between small sub" style="margin-top:8px"><span class="num">${money(sum.spent)} spent</span><span class="num">of ${money(sum.budget)}</span></div>
-      ${sum.budget === 0 ? `<button class="link-btn" data-act="goto-budgets" style="margin-top:6px;padding:0">Set your monthly budgets ›</button>` : ''}
+      <p class="sub">You have this month</p>
+      <p class="big num" style="margin:4px 0 14px;color:${have < 0 ? 'var(--red)' : 'inherit'}" data-count="${have}">${money(have)}</p>
+      <div class="bar thick"><span class="bar-fill" style="width:${earned ? Math.min(100, Math.round(sum.spent / earned * 100)) : (sum.spent ? 100 : 0)}%;background:${have < 0 ? 'var(--red)' : 'var(--accent)'}"></span></div>
+      <div class="grid2" style="margin-top:12px;gap:8px">
+        <div><p class="small sub">Earned so far</p><p class="num" style="font-size:17px;font-weight:600;color:var(--green)">${money(earned)}</p></div>
+        <div style="text-align:right"><p class="small sub">Spent</p><p class="num" style="font-size:17px;font-weight:600">${money(sum.spent)}</p></div>
+      </div>
+      ${held.total ? `<p class="small" style="margin-top:12px;padding:10px 12px;border-radius:12px;background:var(--soft);line-height:1.4">Set aside <b class="num">${money(held.total)}</b> for ${monthName(held.next)}: it’s from your ${held.list.map((h) => parseYmd(h.t.payday).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })).join(' & ')} paycheck but covers ${monthName(held.next)} days. It’s not counted above.</p>` : ''}
+      <button class="sub-row between" data-act="tab" data-id="budget" style="margin-top:12px;padding-top:10px;border-top:0.5px solid var(--line)"><span class="small sub">Budget: ${money(sum.budget, { whole: true })} · <span style="color:${sum.left < 0 ? 'var(--red)' : 'var(--sub)'}">${sum.left < 0 ? money(-sum.left, { whole: true }) + ' over' : money(sum.left, { whole: true }) + ' left'}</span></span><span class="small" style="color:var(--link);font-weight:500">Budget ›</span></button>
     </section>
+    ${pending.length ? `<button class="banner rise pressable" data-act="payday-open" style="background:linear-gradient(160deg,#3DDC6B 0%,#28A745 55%,#1A7F37 100%);box-shadow:0 10px 26px rgba(26,127,55,.3), inset 0 1px 0 rgba(255,255,255,.25)">
+      <span style="width:28px;height:28px;display:flex;align-items:center;justify-content:center;font-size:24px;font-weight:700">$</span>
+      <span class="grow"><span style="display:block;font-size:16px;font-weight:600">${pending.length > 1 ? pending.length + ' paydays to enter' : 'Payday ' + niceDate(pending[0])}</span><span style="display:block;font-size:13px;opacity:.92">Enter how much you got paid</span></span>
+      <span aria-hidden="true">${I.fwd}</span></button>` : ''}
     ${due ? `<button class="banner rise pressable" data-act="close-start">${I.cal}
       <span class="grow"><span style="display:block;font-size:16px;font-weight:600">Close out ${monthName(due)}</span><span style="display:block;font-size:13px;opacity:.92">Review, then move leftovers to your HYSA</span></span>
       <span aria-hidden="true">${I.fwd}</span></button>` : ''}
     <div class="grid2 rise">
       <div class="card" style="padding:16px"><p class="small sub">Next payday</p>
-        ${np ? `<p style="font-size:17px;font-weight:600;margin-top:4px">${niceDate(np)}</p><p class="num" style="font-weight:600;color:var(--green);margin-top:2px">${money(S.pay.amount, { sign: true })}</p>`
+        ${np ? `<p style="font-size:17px;font-weight:600;margin-top:4px">${niceDate(np)}</p><p class="small" style="font-weight:500;color:var(--green);margin-top:2px">${pendingPaydays().length ? 'Enter last paycheck ›' : 'Every other Wed'}</p>`
              : `<button class="link-btn" data-act="goto-pay" style="padding:0">Set paycheck ›</button>`}</div>
       <button class="card pressable" data-act="tab" data-id="savings" style="padding:16px;border:0;text-align:left;width:100%"><p class="small sub">HYSA</p>
         <p class="num" style="font-size:17px;font-weight:600;margin-top:4px">${money(hysaTotal())}</p>
@@ -579,7 +653,7 @@ function renderHome() {
         : `<p class="empty">No budgets yet.</p>`}
     </section>
     <section class="card rise">
-      <div class="between" style="margin-bottom:4px"><h2 class="h2">Recent</h2><span class="small sub">Income this month <b class="num" style="color:var(--green)">${money(incomeIn(m))}</b></span></div>
+      <div class="between" style="margin-bottom:4px"><h2 class="h2">Recent</h2></div>
       ${recent.length ? recent.map(txnRow).join('') : `<p class="empty">Nothing yet. Tap <b>＋</b> to add your first expense.</p>`}
     </section>
   </main>`;
@@ -598,7 +672,7 @@ function renderBudget() {
       <div><p class="small sub">Spent</p><p class="num" style="font-size:17px;font-weight:700;margin-top:2px">${money(sum.spent, { whole: true })}</p></div>
       <div><p class="small sub">Left</p><p class="num" style="font-size:17px;font-weight:700;margin-top:2px;color:${sum.left < 0 ? 'var(--red)' : 'var(--green)'}">${money(sum.left, { whole: true })}</p></div>
     </div>
-    <p class="small sub" style="margin:0 4px">${closed ? `${monthName(m)} is closed out: ${money(S.closes[m].total)} went to your HYSA.` : 'Tap a category to open it. Tap a line to see its expenses.'}</p>
+    <p class="small sub" style="margin:0 4px">${closed ? `${monthName(m)} is closed out: ${money(S.closes[m].total)} went to your HYSA.` : 'Open a category, then tap ○ to mark a line paid. Tap a name to see its expenses.'}</p>
     ${sum.cats.map((c) => { const open = !!ui.open[c.cat.id]; const p = c.budget ? Math.min(100, Math.round(c.spent / c.budget * 100)) : (c.spent ? 100 : 0); const over = c.left < 0;
       return `<section class="card tight rise">
         <button data-act="toggle-cat" data-id="${c.cat.id}" aria-expanded="${open}" style="width:100%;border:0;background:none;text-align:left;padding:16px;display:flex;flex-direction:column;gap:10px">
@@ -608,11 +682,13 @@ function renderBudget() {
           <span class="bar" style="display:block;width:100%;height:6px"><span class="bar-fill" style="width:${p}%;background:${over ? 'var(--red)' : c.cat.color}"></span></span>
         </button>
         ${open ? `<div style="padding:0 16px 8px;animation:fade .3s both">
-          <div class="btable head"><span>Item</span><span class="r">Budget</span><span class="r">Spent</span><span class="r">Left</span></div>
-          ${c.rows.map((r) => { const a = (S.adj[m] && S.adj[m][r.sub.id]) || 0;
-            return `<button class="sub-row btable" data-act="sub-txns" data-id="${r.sub.id}">
-            <span style="font-weight:500">${esc(r.sub.name)}${a ? `<span class="small" style="display:block;color:var(--red);font-weight:400">${money(a)} from last month</span>` : ''}</span><span class="r sub num">${money(r.budget, { whole: true })}</span><span class="r sub num">${money(r.spent, { whole: true })}</span>
-            <span class="r num" style="font-weight:600;color:${r.left < 0 ? 'var(--red)' : 'var(--text)'}">${money(r.left, { whole: true })}</span></button>`; }).join('')}
+          <div class="btable chk head"><span class="sr-only">Paid</span><span>Item</span><span class="r">Budget</span><span class="r">Spent</span><span class="r">Left</span></div>
+          ${c.rows.map((r) => { const a = (S.adj[m] && S.adj[m][r.sub.id]) || 0; const pt = paidTxn(r.sub.id, m);
+            return `<div class="btable chk">
+            <button class="paid-check ${pt ? 'on' : ''}" data-act="paybill" data-id="${r.sub.id}" role="checkbox" aria-checked="${!!pt}" aria-label="${esc(r.sub.name)} paid">${pt ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>' : ''}</button>
+            <button class="sub-row" data-act="sub-txns" data-id="${r.sub.id}" style="font-weight:500;font-size:14px;padding:4px 0">${esc(r.sub.name)}${pt ? `<span class="small" style="display:block;color:var(--green);font-weight:500">Paid ${money(pt.amount, { whole: true })}</span>` : ''}${a ? `<span class="small" style="display:block;color:var(--red);font-weight:400">${money(a)} from last month</span>` : ''}</button>
+            <span class="r sub num">${money(r.budget, { whole: true })}</span><span class="r sub num">${money(r.spent, { whole: true })}</span>
+            <span class="r num" style="font-weight:600;color:${r.left < 0 ? 'var(--red)' : 'var(--text)'}">${money(r.left, { whole: true })}</span></div>`; }).join('')}
         </div>` : ''}
       </section>`; }).join('') || '<div class="card empty">No categories switched on. Go to Settings › Categories.</div>'}
   </main>`;
@@ -689,7 +765,7 @@ function renderSettings() {
       ${row('⏻', '#636366', 'Lock now', '', 'lock-now')}
     </div></div>
     <div class="rise"><p class="group-label">Money</p><div class="card tight">
-      ${row('$', '#1A7F37', 'Paycheck', S.pay.amount ? money(S.pay.amount, { whole: true }) + ' · biweekly' : 'Set up', 'edit-pay')}
+      ${row('$', '#1A7F37', 'Paydays', S.pay.anchor ? 'Every other Wed' : 'Set up', 'edit-pay')}
       ${row('C', '#0071E3', 'Categories', activeCats().length + ' on', 'edit-cats')}
       ${row('B', '#B25000', 'Monthly budgets', money(budgetTotal(), { whole: true }), 'edit-budgets')}
     </div></div>
@@ -840,16 +916,52 @@ function saveDraft() {
     toast(`${money(amount)} · ${s.name}: ${left < 0 ? money(-left) + ' over' : money(left) + ' left'}`); }
 }
 
+SHEETS.paybill = () => {
+  const sh = ui.sheet; const [c, sub] = findSub(sh.subId); const m = sh.m; const pt = paidTxn(sh.subId, m);
+  const b = subBudget(sub, m); const spentOther = spentIn(m, (x) => x.subId === sub.id && (!pt || x.id !== pt.id));
+  const suggest = pt ? pt.amount : Math.max(0, b - spentOther) || b;
+  return `${sheetHead(pt ? 'Paid' : 'Mark as paid', 'Cancel', '<button class="link-btn" data-act="paybill-save" style="font-weight:600">Save</button>')}
+    <div style="text-align:center"><p class="small sub">${esc(c.name)} · ${monthName(m)}</p><h2 class="title" style="font-size:26px;margin-top:2px">${esc(sub.name)}</h2></div>
+    <div class="card" style="display:flex;flex-direction:column;gap:14px">
+      <label class="field">Amount paid${moneyField('id="pb-amt" data-autofocus', suggest)}</label>
+      <label class="field">Date<input class="input" id="pb-date" type="date" value="${esc(pt ? pt.date : (m === monthOf(today()) ? today() : m < monthOf(today()) ? lastDayOf(m) : m + '-01'))}"></label>
+      <p class="small sub">Budget ${money(b)}${spentOther ? ' · other spending ' + money(spentOther) : ''}. Saving records this as an expense.</p>
+    </div>
+    <button class="btn" data-act="paybill-save">${pt ? 'Save changes' : 'Mark paid'}</button>
+    ${pt ? '<button class="link-btn" data-act="paybill-undo" style="align-self:center;color:var(--red)">Mark as not paid</button>' : ''}`;
+};
 SHEETS.name = () => `${sheetHead('Your name', 'Cancel', '<button class="link-btn" data-act="name-save" style="font-weight:600">Save</button>')}
     <label class="field">Name<input class="input" id="f-name" value="${esc(S.profile.name)}" data-autofocus></label>`;
 SHEETS.pay = () => {
-  const np = nextPayday();
-  return `${sheetHead('Paycheck', 'Cancel', '<button class="link-btn" data-act="pay-save" style="font-weight:600">Save</button>')}
-    <div class="card" style="display:flex;flex-direction:column;gap:14px">
-      <label class="field">Take-home amount${moneyField('id="f-pay"', S.pay.amount)}</label>
-      <label class="field">Date of one real payday<input class="input" id="f-anchor" type="date" value="${esc(S.pay.anchor || today())}"></label>
+  const sh = ui.sheet; const np = nextPayday(); const weds = recentWednesdays(3);
+  const per = sh.anchor ? payPeriod(sh.anchor) : null;
+  const fmt = (d) => parseYmd(d).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+  return `${sheetHead('Paydays', 'Cancel', '<button class="link-btn" data-act="pay-save" style="font-weight:600">Save</button>')}
+    <div class="card" style="display:flex;flex-direction:column;gap:12px">
+      <p class="field" style="margin:0">A recent payday</p>
+      <div class="grid3">${weds.map((d) => `<button class="chip ${d === sh.anchor ? 'on' : ''}" data-act="pay-anchor" data-id="${d}" style="justify-content:center;height:46px;border-radius:12px">${parseYmd(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })}</button>`).join('')}</div>
+      <label class="field">Or pick a date<input class="input" type="date" value="${esc(sh.anchor || '')}" data-in="pay-anchor"></label>
     </div>
-    <p class="small sub" style="margin:0 4px">Paychecks are added every 14 days from that date. A new amount applies from the next paycheck; past ones stay as they were.${np ? ' Next: ' + niceDate(np) + '.' : ''}</p>`;
+    ${per ? `<div class="card"><p class="small sub" style="line-height:1.45">Each paycheck covers 10 workdays: Monday to Friday of the week before payday and of payday’s week. For ${fmt(sh.anchor)}: <b style="color:var(--text)">${fmt(per.start)} – ${fmt(per.end)}</b>. Weekends aren’t counted.</p></div>` : ''}
+    <p class="small sub" style="margin:0 4px">Every other Wednesday from that date, the app asks how much you got.${np ? ' Next: ' + niceDate(np) + '.' : ''}</p>`;
+};
+SHEETS.payday = () => {
+  const sh = ui.sheet; const t = sh.editId && S.txns.find((x) => x.id === sh.editId);
+  const per = payPeriod(sh.payday); const fmt = (d) => parseYmd(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+  const pending = pendingPaydays().length;
+  return `${sheetHead(t ? 'Edit paycheck' : 'Payday', t ? 'Cancel' : '', '<button class="link-btn" data-act="payday-save" style="font-weight:600">Save</button>')}
+    <div style="text-align:center;padding:6px 0 2px">
+      <div style="width:64px;height:64px;border-radius:20px;margin:0 auto 10px;background:linear-gradient(160deg,#34C759,#1A7F37);display:flex;align-items:center;justify-content:center;color:#FFF;font-size:30px;font-weight:700;box-shadow:0 10px 24px rgba(26,127,55,.3)">$</div>
+      <h2 class="title" style="font-size:26px">${t ? niceDate(sh.payday) : 'It’s payday!'}</h2>
+      <p class="sub" style="margin-top:4px">${t ? '' : niceDate(sh.payday) + ' · '}covers ${fmt(per.start)} – ${fmt(per.end)}${!t && pending > 1 ? ` · ${pending} paydays to enter` : ''}</p>
+    </div>
+    <div class="card" style="display:flex;flex-direction:column;gap:14px">
+      <label class="field">How much did you get paid?${moneyField('id="p-amt" data-autofocus', t ? t.amount : 0)}</label>
+      <label class="field">Backpay or bonus included? (optional)${moneyField('id="p-extra"', t ? t.extra || 0 : 0)}</label>
+      <p class="small sub">Regular pay is split across the 10 workdays it covers (Mon–Fri, no weekends). Backpay or a bonus counts fully in ${monthName(monthOf(sh.payday))}.</p>
+    </div>
+    <button class="btn" data-act="payday-save">Save paycheck</button>
+    <div class="between">${t ? '<span></span>' : '<button class="link-btn" data-act="payday-later">Not yet</button>'}<button class="link-btn" data-act="payday-none" style="color:var(--red)">${t ? 'Delete paycheck' : 'I wasn’t paid this time'}</button></div>`;
 };
 SHEETS.cats = () => `${sheetHead('Categories', 'Done')}${categoryEditor()}`;
 SHEETS.budgets = () => `${sheetHead('Monthly budgets', 'Done')}<p class="small sub" style="margin:0 4px">Each resets on the 1st of the month.</p>${budgetEditor()}`;
@@ -944,16 +1056,25 @@ const A = {
   'tab': (el) => { ui.tab = el.dataset.id; if (ui.tab === 'budget') ui.budgetMonth = monthOf(today()); render(); window.scrollTo(0, 0); },
   'add': () => { if (!activeCats().length) { toast('Switch on a category in Settings first'); return; } openSheet('add', { d: newDraft() }); },
   'edit': (el) => { const x = S.txns.find((t) => t.id === el.dataset.id); if (!x) return;
-    const d = { ...newDraft(x.type), type: x.type, amount: centsToInput(x.amount), date: x.date, note: x.auto ? '' : (x.note || ''), editId: x.id };
+    if (isPaycheck(x)) return openSheet('payday', { payday: x.payday, editId: x.id });
+    const d = { ...newDraft(x.type), type: x.type, amount: centsToInput(x.amount), date: x.date, note: x.note || '', editId: x.id };
     if (x.type === 'income') d.source = x.source || 'Other'; else { d.catId = x.catId; d.subId = x.subId; }
     openSheet('add', { d }); },
-  'sheet-close': () => { closeSheet(); render(); },
+  'sheet-close': () => { if (ui.sheet && ui.sheet.kind === 'payday' && !ui.sheet.editId) paydaySnoozed = true; closeSheet(); render(); },
   'open-cat': (el) => { ui.tab = 'budget'; ui.budgetMonth = monthOf(today()); ui.open[el.dataset.id] = true; render(); window.scrollTo(0, 0); },
   'toggle-cat': (el) => { ui.open[el.dataset.id] = !ui.open[el.dataset.id]; render(); },
   'month': (el) => { ui.budgetMonth = shiftMonth(ui.budgetMonth, Number(el.dataset.n)); render(); },
   'sub-txns': (el) => openSheet('subtx', { subId: el.dataset.id }),
+  'paybill': (el) => openSheet('paybill', { subId: el.dataset.id, m: ui.budgetMonth }),
+  'paybill-save': () => {
+    const sh = ui.sheet; const amt = toCents($('#pb-amt').value); if (amt <= 0) return toast('Enter the amount');
+    const [c, sub] = findSub(sh.subId); const date = $('#pb-date').value || today(); const pt = paidTxn(sh.subId, sh.m);
+    if (pt) Object.assign(pt, { amount: amt, date }); else S.txns.push({ id: uid(), at: Date.now(), type: 'expense', amount: amt, catId: c.id, subId: sub.id, date, note: '', paid: true });
+    save(); closeSheet(); render(); toast(`${sub.name} paid · ${money(amt)}`);
+  },
+  'paybill-undo': () => { const sh = ui.sheet; const pt = paidTxn(sh.subId, sh.m); if (pt) S.txns = S.txns.filter((x) => x.id !== pt.id); save(); closeSheet(); render(); toast('Marked as not paid'); },
   'goto-budgets': () => openSheet('budgets'),
-  'goto-pay': () => openSheet('pay'),
+  'goto-pay': () => A['edit-pay'](),
 
   /* draft */
   'd-type': (el) => { ui.sheet.d.type = el.dataset.id; renderSheet(); },
@@ -1000,10 +1121,17 @@ const A = {
     }
   },
   'setup-faceid': async () => { try { await faceIdRegister(); toast('Face ID is on'); A['setup-next'](); } catch (e) { toast('Face ID wasn’t set up. You can try again in Settings.'); } },
+  'setup-payday': (el) => { ui.setup.payday = el.dataset.id; ui.setup.otherOpen = false; keepSetupPay(); render(); },
+  'setup-payday-other': () => { ui.setup.otherOpen = true; keepSetupPay(); render(); },
   'setup-pay': async () => {
-    const amount = toCents($('#f-pay').value), anchor = $('#f-anchor').value || '';
-    if (anchor && parseYmd(anchor).getDay() !== 3 && !(await ask({ title: 'That’s not a Wednesday', msg: 'Paychecks will be added every 14 days from ' + niceDate(anchor) + '.', ok: 'Use it anyway' }))) return;
-    S.pay.amount = amount; S.pay.anchor = anchor; save(); A['setup-next']();
+    keepSetupPay(); const st = ui.setup; const payday = st.payday || recentWednesdays(1)[0];
+    if (parseYmd(payday).getDay() !== 3 && !(await ask({ title: 'That’s not a Wednesday', msg: 'Paydays will be counted every 14 days from ' + niceDate(payday) + '.', ok: 'Use it anyway' }))) return;
+    if (payday > today()) return toast('Pick a payday that already happened');
+    S.pay.anchor = payday; S.pay.posted = [];
+    S.txns = S.txns.filter((x) => !isPaycheck(x));
+    if (st.payAmt || st.payExtra) recordPaycheck(payday, st.payAmt || 0, st.payExtra || 0);
+    else S.pay.posted.push(payday);
+    save(); A['setup-next']();
   },
   'setup-savings': () => {
     S.roth.balance = toCents($('#f-roth').value); S.fid.balance = toCents($('#f-fid').value);
@@ -1014,7 +1142,7 @@ const A = {
     if (S.fid.balance) logEntry({ acct: 'fid', kind: 'start', amount: S.fid.balance });
     save(); A['setup-next']();
   },
-  'setup-finish': () => { S.setupDone = true; save(); ui.unlocked = true; ui.tab = 'home'; const n = postPaychecks(); render(); window.scrollTo(0, 0); if (n) toast(`${n === 1 ? 'Paycheck' : n + ' paychecks'} added`); },
+  'setup-finish': () => { S.setupDone = true; save(); ui.unlocked = true; ui.tab = 'home'; render(); window.scrollTo(0, 0); setTimeout(promptPayday, 450); },
 
   /* category editor */
   'cat-open': (el) => { ui.setup.openCat = ui.setup.openCat === el.dataset.id ? null : el.dataset.id; const c = catById(el.dataset.id); if (c && !c.on) { c.on = true; save(); } refresh(); },
@@ -1040,13 +1168,35 @@ const A = {
   'theme': (el) => { S.theme = el.dataset.id; save(); render(); },
   'edit-name': () => openSheet('name'),
   'name-save': () => { S.profile.name = ($('#f-name').value || '').trim(); save(); closeSheet(); render(); },
-  'edit-pay': () => openSheet('pay'),
+  'edit-pay': () => openSheet('pay', { anchor: S.pay.anchor ? lastPayday() : recentWednesdays(1)[0], weekStart: S.pay.weekStart || 0 }),
   'pay-save': async () => {
-    const amount = toCents($('#f-pay').value); const anchor = $('#f-anchor').value || '';
-    if (anchor && parseYmd(anchor).getDay() !== 3 && !(await ask({ title: 'That’s not a Wednesday', msg: 'Paychecks will be added every 14 days from ' + niceDate(anchor) + '.', ok: 'Use it anyway' }))) return;
-    if (anchor !== S.pay.anchor) S.pay.posted = S.txns.filter((x) => x.auto).map((x) => x.date);
-    S.pay.amount = amount; S.pay.anchor = anchor; save(); closeSheet(); const n = postPaychecks(); render(); toast(n ? 'Saved. Paycheck added.' : 'Paycheck saved');
+    const anchor = ui.sheet.anchor;
+    if (!anchor) return toast('Pick a payday');
+    if (parseYmd(anchor).getDay() !== 3 && !(await ask({ title: 'That’s not a Wednesday', msg: 'Paydays will be counted every 14 days from ' + niceDate(anchor) + '.', ok: 'Use it anyway' }))) return;
+    const sameSchedule = S.pay.anchor && Math.round((parseYmd(anchor) - parseYmd(S.pay.anchor)) / 864e5) % 14 === 0;
+    const changed = !sameSchedule;
+    if (changed) S.pay.anchor = anchor;
+    if (changed) { S.pay.posted = S.txns.filter(isPaycheck).map((x) => x.payday); const days = paydaysBetween(anchor, today()); for (const d of days) if (d < anchor) S.pay.posted.push(d); if (!S.pay.posted.length && days.length > 1) S.pay.posted.push(...days.slice(0, -1)); }
+    save(); closeSheet(); render(); toast('Paydays saved'); setTimeout(promptPayday, 400);
   },
+  'pay-week': (el) => { ui.sheet.weekStart = Number(el.dataset.id); renderSheet(); },
+  'pay-anchor': (el) => { ui.sheet.anchor = el.dataset.id; renderSheet(); },
+  'payday-save': () => {
+    const sh = ui.sheet; const amt = toCents($('#p-amt').value), extra = toCents($('#p-extra').value);
+    if (!amt && !extra) return toast('Enter how much you got');
+    recordPaycheck(sh.payday, amt, extra, sh.editId); closeSheet(); render();
+    toast(`Paycheck saved: ${money(amt + extra, { sign: true })}`);
+    setTimeout(promptPayday, 500);
+  },
+  'payday-later': () => { paydaySnoozed = true; closeSheet(); render(); },
+  'payday-none': async () => {
+    const sh = ui.sheet;
+    if (!(await ask({ title: 'No paycheck on ' + niceDate(sh.payday) + '?', msg: 'The app won’t ask about this payday again.', ok: 'Not paid' }))) return;
+    if (sh.editId) S.txns = S.txns.filter((x) => x.id !== sh.editId);
+    if (!S.pay.posted.includes(sh.payday)) S.pay.posted.push(sh.payday);
+    save(); closeSheet(); render(); setTimeout(promptPayday, 500);
+  },
+  'payday-open': () => { paydaySnoozed = false; promptPayday(); },
   'edit-cats': () => { ui.setup.openCat = null; openSheet('cats'); },
   'edit-budgets': () => openSheet('budgets'),
   'edit-buckets': () => openSheet('buckets'),
@@ -1190,6 +1340,8 @@ function onInput(el) {
     const t = $('#hysa-total'); if (t) t.textContent = money(hysaTotal());
     return;
   } else if (k === 'bucket-name') { const b = bucketById(el.dataset.id); const v = el.value.trim(); if (v) { b.name = v; save(); } return; }
+  else if (k === 'setup-anchor') { ui.setup.payday = el.value; return; }
+  else if (k === 'pay-anchor') { if (el.value) { ui.sheet.anchor = el.value; renderSheet(); } return; }
   else if (k === 'interest-to') { S.hysa.interestTo = el.value; save(); return; }
   else if (k === 'sweep') { const gen = generalBucket(); if (el.value === gen.id) delete S.sweep[el.dataset.id]; else S.sweep[el.dataset.id] = el.value; save(); return; }
   else if (k === 'check') { const d = toCents(el.value) - hysaTotal(); ui.sheet.bal = toCents(el.value); ui.sheet.diff = d; const p = $('#c-diff'); if (p) p.textContent = diffText(d); return; }
@@ -1221,7 +1373,7 @@ document.addEventListener('visibilitychange', () => {
   if (document.hidden) { ui.hiddenAt = Date.now(); return; }
   if (ui.unlocked && ui.hiddenAt && Date.now() - ui.hiddenAt > LOCK_AFTER_MS) {
     ui.unlocked = false; ui.sheet = null; $('#sheet-root').innerHTML = ''; $('#alert-root').innerHTML = ''; render();
-  } else if (ui.unlocked) { const n = postPaychecks(); if (n || dueMonth()) render(); if (n) toast('Paycheck added'); }
+  } else if (ui.unlocked) { render(); setTimeout(promptPayday, 400); }
 });
 if (window.matchMedia) { const mq = window.matchMedia('(prefers-color-scheme: dark)'); mq.addEventListener && mq.addEventListener('change', () => applyTheme()); }
 
@@ -1230,5 +1382,5 @@ load();
 render();
 faceIdAvailable().then((ok) => { faceOk = ok; if (!S.setupDone || !ui.unlocked) render(); });
 if ('serviceWorker' in navigator && location.hostname.endsWith('github.io')) navigator.serviceWorker.register('sw.js').catch(() => {});
-window.__lm = { get S() { return S; }, closeCalc, dueMonth };
+window.__lm = { get S() { return S; }, closeCalc, dueMonth, earnedIn, heldFor };
 })();
