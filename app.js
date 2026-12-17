@@ -3,7 +3,7 @@
 'use strict';
 
 const STORE_KEY = 'lamonnaie.v1';
-const VERSION = '1.1';
+const VERSION = '1.2';
 const LOCK_AFTER_MS = 60 * 1000;
 
 /* ---------- helpers ---------- */
@@ -1377,10 +1377,30 @@ document.addEventListener('visibilitychange', () => {
 });
 if (window.matchMedia) { const mq = window.matchMedia('(prefers-color-scheme: dark)'); mq.addEventListener && mq.addEventListener('change', () => applyTheme()); }
 
+/* ---------- updates: check for a newer version whenever the app comes back ---------- */
+let updateReady = false;
+async function checkUpdate() {
+  if (!location.hostname.endsWith('github.io') || !navigator.onLine) return;
+  try {
+    const r = await fetch('version.json?t=' + Date.now(), { cache: 'no-store' }); if (!r.ok) return;
+    const v = (await r.json()).version; if (!v || v === VERSION) return;
+    if (!ui.unlocked || !S.setupDone) { location.reload(); return; }
+    if (!updateReady) { updateReady = true; showUpdateBar(v); }
+  } catch (e) {}
+}
+function showUpdateBar(v) {
+  const bar = document.createElement('button'); bar.className = 'update-bar'; bar.type = 'button';
+  bar.innerHTML = `<b>Update ready</b> · LaMonnaie ${esc(v)} · Tap to update`;
+  bar.addEventListener('click', () => location.reload());
+  document.body.appendChild(bar);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(checkUpdate, 300); });
+
 /* ---------- start ---------- */
 load();
 render();
 faceIdAvailable().then((ok) => { faceOk = ok; if (!S.setupDone || !ui.unlocked) render(); });
-if ('serviceWorker' in navigator && location.hostname.endsWith('github.io')) navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && location.hostname.endsWith('github.io')) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((reg) => reg.update()).catch(() => {});
+checkUpdate();
 window.__lm = { get S() { return S; }, closeCalc, dueMonth, earnedIn, heldFor };
 })();

@@ -262,3 +262,4 @@ input[type="date"].input { width: 100%; }
 input[type="date"]::-webkit-date-and-time-value { text-align: left; margin: 0; }
 input[type="date"]::-webkit-calendar-picker-indicator { opacity: .6; }
 .list-row input[type="date"] { width: auto; line-height: 38px; }
+.update-bar { position: fixed; left: 12px; right: 12px; max-width: 536px; margin: 0 auto; bottom: calc(env(safe-area-inset-bottom) + 90px); z-index: 30; border: 0; border-radius: 16px; padding: 14px 16px; font-size: 15px; color: #FFF; background: linear-gradient(160deg, #2E8BFF, #0071E3); box-shadow: 0 10px 26px rgba(0,113,227,0.35); animation: rise .4s cubic-bezier(.2,.8,.2,1) both; text-align: center; }
