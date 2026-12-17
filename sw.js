@@ -1,5 +1,5 @@
 /* LaMonnaie offline support: keeps the app files on the phone so it opens with no internet. */
-const CACHE = 'lamonnaie-v1-step1';
+const CACHE = 'lamonnaie-1.0';
 const FILES = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest',
   './icons/apple-touch-icon.png', './icons/icon-192.png', './icons/icon-512.png'];
 

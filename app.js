@@ -3,7 +3,7 @@
 'use strict';
 
 const STORE_KEY = 'lamonnaie.v1';
-const VERSION = '1.0 (step 1)';
+const VERSION = '1.0';
 const LOCK_AFTER_MS = 60 * 1000;
 
 /* ---------- helpers ---------- */
@@ -14,9 +14,9 @@ const money = (cents, o = {}) => {
   const neg = cents < 0, v = Math.abs(cents) / 100;
   const whole = o.whole && Number.isInteger(v);
   const s = v.toLocaleString('en-US', { minimumFractionDigits: whole ? 0 : 2, maximumFractionDigits: 2 });
-  return (neg ? '−' : (o.sign ? '+' : '')) + '$' + s;
+  return (neg ? '−' : (o.sign && cents > 0 ? '+' : '')) + '$' + s;
 };
-const toCents = (str) => { const n = parseFloat(String(str).replace(/[^0-9.]/g, '')); return Number.isFinite(n) ? Math.round(n * 100) : 0; };
+const toCents = (str) => { const n = parseFloat(String(str ?? '').replace(/[^0-9.]/g, '')); return Number.isFinite(n) ? Math.round(n * 100) : 0; };
 const centsToInput = (c) => (c ? (c / 100).toFixed(2).replace(/\.00$/, '') : '');
 const pad = (n) => String(n).padStart(2, '0');
 const ymd = (d) => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
@@ -25,14 +25,18 @@ const today = () => ymd(new Date());
 const monthOf = (s) => s.slice(0, 7);
 const monthName = (key, withYear) => parseYmd(key + '-01').toLocaleDateString('en-US', withYear ? { month: 'long', year: 'numeric' } : { month: 'long' });
 const shiftMonth = (key, n) => { const d = parseYmd(key + '-01'); d.setMonth(d.getMonth() + n); return monthOf(ymd(d)); };
+const lastDayOf = (key) => { const d = parseYmd(shiftMonth(key, 1) + '-01'); d.setDate(0); return ymd(d); };
 const niceDate = (s) => {
+  if (!s) return '';
   const t = today(); if (s === t) return 'Today';
   const y = new Date(); y.setDate(y.getDate() - 1); if (s === ymd(y)) return 'Yesterday';
-  return parseYmd(s).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+  const d = parseYmd(s);
+  return d.toLocaleDateString('en-US', d.getFullYear() === new Date().getFullYear() ? { weekday: 'short', month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' });
 };
 const rand = (n) => crypto.getRandomValues(new Uint8Array(n));
-const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+const b64 = (buf) => { const a = new Uint8Array(buf); let s = ''; for (let i = 0; i < a.length; i += 0x8000) s += String.fromCharCode.apply(null, a.subarray(i, i + 0x8000)); return btoa(s); };
 const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const clone = (o) => JSON.parse(JSON.stringify(o));
 
 /* ---------- default data ---------- */
 const PALETTE = ['#0071E3', '#34C759', '#FF9F0A', '#AF52DE', '#5AC8FA', '#FF375F', '#5856D6', '#30B0C7', '#A2845E', '#FFCC00', '#FF6482', '#64D2FF', '#8E8E93', '#636366'];
@@ -53,23 +57,50 @@ const DEFAULT_CATS = [
   ['Family', '#636366', ['Childcare', 'School', 'Allowance'], false],
   ['Other', '#636366', ['Bank fees', 'Unexpected'], true]
 ];
+const DEFAULT_BUCKETS = [['Emergency Fund', '#0071E3'], ['General Savings', '#34C759', true], ['Car Reserve', '#FF9F0A'], ['Home Reserve', '#AF52DE'], ['Travel', '#5AC8FA'], ['Medical', '#FF375F'], ['Holidays & Gifts', '#8E8E93']];
+/* leftover → bucket defaults: [category, subcategory, bucket] */
+const DEFAULT_SWEEP = [['Car', 'Car service', 'Car Reserve'], ['Home', 'Repairs', 'Home Reserve'], ['Health', 'Doctor/Dental/Vision', 'Medical'], ['Fun', 'Travel', 'Travel'], ['Giving', 'Gifts', 'Holidays & Gifts']];
 const INCOME_SOURCES = ['Paycheck', 'Side job', 'Refund', 'Gift', 'Cash back', 'Other'];
 
 function freshState() {
-  return {
-    v: 1, setupDone: false, createdAt: today(),
+  const S0 = {
+    v: 2, setupDone: false, createdAt: today(),
     profile: { name: '' }, sec: null, faceId: null, theme: 'system',
     pay: { amount: 0, anchor: '', posted: [] },
     cats: DEFAULT_CATS.map(([name, color, subs, on]) => ({ id: uid(), name, color, on, custom: false,
       subs: subs.map((s) => ({ id: uid(), name: s, on: true, budget: 0, custom: false })) })),
     txns: [], adj: {}
   };
+  return migrate(S0);
+}
+function migrate(s) {
+  if (!s.hysa) {
+    const buckets = DEFAULT_BUCKETS.map(([name, color, general]) => ({ id: uid(), name, color, balance: 0, general: !!general }));
+    s.hysa = { buckets, interestTo: buckets.find((b) => b.general).id };
+  }
+  if (!s.roth) s.roth = { balance: 0, updated: '' };
+  if (!s.fid) s.fid = { balance: 0, updated: '' };
+  if (!s.log) s.log = [];
+  if (!s.sweep) {
+    s.sweep = {};
+    for (const [cn, sn, bn] of DEFAULT_SWEEP) {
+      const c = s.cats.find((x) => x.name === cn); const sub = c && c.subs.find((x) => x.name === sn);
+      const b = s.hysa.buckets.find((x) => x.name === bn);
+      if (sub && b) s.sweep[sub.id] = b.id;
+    }
+  }
+  if (!s.closedThrough) s.closedThrough = shiftMonth(monthOf(s.createdAt || today()), -1);
+  if (!s.closes) s.closes = {};
+  if (!('lastBackup' in s)) s.lastBackup = null;
+  if (!s.adj) s.adj = {};
+  s.v = 2;
+  return s;
 }
 
 /* ---------- storage ---------- */
 let S;
 function load() {
-  try { const raw = localStorage.getItem(STORE_KEY); S = raw ? JSON.parse(raw) : freshState(); }
+  try { const raw = localStorage.getItem(STORE_KEY); S = raw ? migrate(JSON.parse(raw)) : freshState(); }
   catch (e) { S = freshState(); }
 }
 function save() {
@@ -86,11 +117,12 @@ const activeCats = () => S.cats.filter((c) => c.on);
 const subBudget = (sub, m) => sub.budget + ((S.adj[m] && S.adj[m][sub.id]) || 0);
 const spentIn = (m, pred) => S.txns.reduce((t, x) => (x.type === 'expense' && monthOf(x.date) === m && pred(x) ? t + x.amount : t), 0);
 const incomeIn = (m) => S.txns.reduce((t, x) => (x.type === 'income' && monthOf(x.date) === m ? t + x.amount : t), 0);
+const budgetTotal = () => activeCats().reduce((t, c) => t + c.subs.filter((s) => s.on).reduce((a, s) => a + s.budget, 0), 0);
 function catSummary(cat, m) {
-  const subs = cat.subs.filter((s) => s.on || spentIn(m, (x) => x.subId === s.id) > 0);
-  const rows = subs.map((s) => { const b = s.on ? subBudget(s, m) : 0; const sp = spentIn(m, (x) => x.subId === s.id); return { sub: s, budget: b, spent: sp, left: b - sp }; });
+  const subs = cat.subs.filter((s) => (cat.on && s.on) || spentIn(m, (x) => x.subId === s.id) > 0);
+  const rows = subs.map((s) => { const b = cat.on && s.on ? subBudget(s, m) : 0; const sp = spentIn(m, (x) => x.subId === s.id); return { cat, sub: s, budget: b, spent: sp, left: b - sp }; });
   const budget = rows.reduce((t, r) => t + r.budget, 0);
-  const spent = spentIn(m, (x) => x.catId === cat.id);
+  const spent = rows.reduce((t, r) => t + r.spent, 0);
   return { cat, rows, budget, spent, left: budget - spent };
 }
 function monthSummary(m) {
@@ -99,6 +131,14 @@ function monthSummary(m) {
   const spent = cats.reduce((t, c) => t + c.spent, 0);
   return { cats, budget, spent, left: budget - spent };
 }
+
+/* ---------- savings ---------- */
+const buckets = () => S.hysa.buckets;
+const bucketById = (id) => S.hysa.buckets.find((b) => b.id === id);
+const generalBucket = () => S.hysa.buckets.find((b) => b.general) || S.hysa.buckets[0];
+const hysaTotal = () => S.hysa.buckets.reduce((t, b) => t + b.balance, 0);
+const allTotal = () => hysaTotal() + S.roth.balance + S.fid.balance;
+function logEntry(e) { S.log.push({ id: uid(), at: Date.now(), date: today(), ...e }); }
 
 /* ---------- paychecks: every other Wednesday from the anchor date ---------- */
 function paydaysBetween(fromYmd, toYmd) {
@@ -126,14 +166,65 @@ function postPaychecks() {
   return n;
 }
 
-/* ---------- security: passcode (PBKDF2) + Face ID (device passkey) ---------- */
-async function hashPin(pin, saltB64, iter) {
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unb64(saltB64), iterations: iter }, key, 256);
-  return b64(bits);
+/* ---------- month-end close-out ---------- */
+function dueMonth() {
+  const m = shiftMonth(S.closedThrough, 1); const cur = monthOf(today());
+  if (m < cur) return m;
+  if (m === cur && today() === lastDayOf(m)) return m;
+  return null;
 }
-async function setPin(pin) { const salt = b64(rand(16)); const iter = 150000; S.sec = { salt, iter, hash: await hashPin(pin, salt, iter) }; save(); }
-async function checkPin(pin) { return S.sec && (await hashPin(pin, S.sec.salt, S.sec.iter)) === S.sec.hash; }
+/* Leftovers go to each line's bucket (default General Savings). Overspending reduces the total:
+   it is taken from General Savings first, then from the other buckets, largest first.
+   If the month is negative overall, nothing moves and each overspent line starts next month lower. */
+function closeCalc(m) {
+  const sum = monthSummary(m); const gen = generalBucket();
+  const pos = [], over = [];
+  for (const c of sum.cats) for (const r of c.rows) {
+    if (r.left > 0) { const b = bucketById(S.sweep[r.sub.id]) || gen; pos.push({ ...r, bucket: b }); }
+    else if (r.left < 0) over.push(r);
+  }
+  const per = {};
+  for (const p of pos) per[p.bucket.id] = (per[p.bucket.id] || 0) + p.left;
+  const leftoverTotal = pos.reduce((t, p) => t + p.left, 0);
+  const overTotal = over.reduce((t, r) => t - r.left, 0);
+  const total = leftoverTotal - overTotal;
+  const carry = {}; const perBucket = {};
+  if (total <= 0) { for (const r of over) carry[r.sub.id] = r.left; }
+  else {
+    let need = overTotal;
+    const order = Object.keys(per).sort((a, b) => (a === gen.id ? -1 : b === gen.id ? 1 : per[b] - per[a]));
+    for (const id of order) { const take = Math.min(need, per[id]); perBucket[id] = per[id] - take; need -= take; }
+    for (const id of Object.keys(perBucket)) if (!perBucket[id]) delete perBucket[id];
+  }
+  return { m, sum, pos, over, per, perBucket, leftoverTotal, overTotal, total, carry };
+}
+function applyClose(m) {
+  const r = closeCalc(m); const next = shiftMonth(m, 1);
+  for (const [id, amt] of Object.entries(r.perBucket)) {
+    const b = bucketById(id); if (!b) continue; b.balance += amt;
+    logEntry({ acct: 'hysa', kind: 'sweep', bucketId: id, amount: amt, note: monthName(m) + ' leftovers' });
+  }
+  if (Object.keys(r.carry).length) { S.adj[next] = S.adj[next] || {}; for (const [sid, v] of Object.entries(r.carry)) S.adj[next][sid] = (S.adj[next][sid] || 0) + v; }
+  S.closes[m] = { at: Date.now(), perBucket: r.perBucket, carry: r.carry, total: Math.max(0, r.total) };
+  S.closedThrough = m; save();
+  return r;
+}
+function undoLastClose() {
+  const m = S.closedThrough; const c = S.closes[m]; if (!c) return false;
+  for (const [id, amt] of Object.entries(c.perBucket)) { const b = bucketById(id); if (b) { b.balance -= amt; logEntry({ acct: 'hysa', kind: 'undo', bucketId: id, amount: -amt, note: 'Undid ' + monthName(m) + ' close-out' }); } }
+  const next = shiftMonth(m, 1);
+  for (const [sid, v] of Object.entries(c.carry)) { if (S.adj[next]) { S.adj[next][sid] = (S.adj[next][sid] || 0) - v; if (!S.adj[next][sid]) delete S.adj[next][sid]; } }
+  delete S.closes[m]; S.closedThrough = shiftMonth(m, -1); save();
+  return m;
+}
+
+/* ---------- security: passcode (PBKDF2) + Face ID (device passkey) ---------- */
+async function pbkdf2(pin, saltB64, iter, bits = 256) {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(pin), 'PBKDF2', false, ['deriveBits']);
+  return crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt: unb64(saltB64), iterations: iter }, key, bits);
+}
+async function setPin(pin) { const salt = b64(rand(16)); const iter = 150000; S.sec = { salt, iter, hash: b64(await pbkdf2(pin, salt, iter)) }; save(); }
+async function checkPin(pin) { return !!S.sec && b64(await pbkdf2(pin, S.sec.salt, S.sec.iter)) === S.sec.hash; }
 async function faceIdAvailable() {
   try { return !!(window.PublicKeyCredential && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()); } catch (e) { return false; }
 }
@@ -153,12 +244,41 @@ async function faceIdCheck() {
   return !!res;
 }
 
+/* ---------- backup: encrypted with the passcode ---------- */
+async function aesKey(pin, saltB64) {
+  const bits = await pbkdf2(pin, saltB64, 200000);
+  return crypto.subtle.importKey('raw', bits, 'AES-GCM', false, ['encrypt', 'decrypt']);
+}
+async function makeBackup(pin) {
+  const salt = b64(rand(16)), iv = rand(12);
+  const data = clone(S); data.faceId = null;
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await aesKey(pin, salt), new TextEncoder().encode(JSON.stringify(data)));
+  return JSON.stringify({ app: 'LaMonnaie', kind: 'backup', v: 2, created: new Date().toISOString(), salt, iv: b64(iv), data: b64(ct) });
+}
+async function readBackup(text, pin) {
+  const f = JSON.parse(text);
+  if (f.app !== 'LaMonnaie' || !f.data) throw new Error('notbackup');
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(f.iv) }, await aesKey(pin, f.salt), unb64(f.data));
+  return migrate(JSON.parse(new TextDecoder().decode(pt)));
+}
+async function shareBackup(text) {
+  const name = 'LaMonnaie backup ' + today() + '.json';
+  const file = new File([text], name, { type: 'application/json' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: 'LaMonnaie backup' }); return true; }
+    catch (e) { if (e && e.name === 'AbortError') return false; }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = name; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  return true;
+}
+
 /* ---------- UI state ---------- */
 const ui = {
-  view: 'lock', unlocked: false, tab: 'home', budgetMonth: monthOf(today()), open: {}, hiddenAt: 0,
+  unlocked: false, tab: 'home', budgetMonth: monthOf(today()), open: {}, hiddenAt: 0,
   pin: '', pinBad: false, pinFails: 0, pinLockUntil: 0,
   setup: { step: 0, pin1: '', pin: '', openCat: null },
-  sheet: null
+  sheet: null, close: null
 };
 let faceOk = false;
 
@@ -172,38 +292,58 @@ const I = {
   face: '<svg width="52" height="52" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><path d="M9 9.5v1M15 9.5v1M12 9.5v3.5h-1M9.5 15.5c1.4 1.2 3.6 1.2 5 0"/></svg>',
   logo: '<svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10h18L12 4z"/><path d="M5 10v8M9.5 10v8M14.5 10v8M19 10v8M3 21h18"/></svg>',
   back: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>',
-  fwd: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>'
+  fwd: '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>',
+  cal: '<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="#FFFFFF" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M3 10h18M8 3v4M16 3v4M9 15l2 2 4-4"/></svg>',
+  check: '<svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#FFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+  swap: '<svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 7h12l-3-3M17 17H5l3 3"/></svg>'
 };
 
-/* ---------- toast ---------- */
+/* ---------- toast & alert ---------- */
 let toastTimer;
 function toast(msg) {
   const t = $('#toast'); t.textContent = msg; t.classList.add('show');
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 2600);
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('show'), 2800);
+}
+function ask({ title, msg = '', ok = 'OK', cancel = 'Cancel', danger = false }) {
+  return new Promise((resolve) => {
+    const root = $('#alert-root');
+    root.innerHTML = `<div class="alert-dim"></div><div class="alert" role="alertdialog" aria-modal="true" aria-labelledby="a-t"><div class="a-body"><p class="a-title" id="a-t">${esc(title)}</p>${msg ? `<p class="a-msg">${esc(msg)}</p>` : ''}</div>
+      <div class="a-btns">${cancel ? `<button data-a="0">${esc(cancel)}</button>` : ''}<button data-a="1" class="ok ${danger ? 'danger' : ''}">${esc(ok)}</button></div></div>`;
+    root.querySelectorAll('[data-a]').forEach((b) => b.addEventListener('click', (e) => { e.stopPropagation(); root.innerHTML = ''; resolve(b.dataset.a === '1'); }));
+    setTimeout(() => { const b = root.querySelector('.ok'); b && b.focus(); }, 50);
+  });
 }
 
 /* ---------- render root ---------- */
 function applyTheme() { document.documentElement.dataset.theme = S.theme || 'system'; }
+const TAB_TITLES = { home: 'Home', budget: 'Budget', savings: 'Savings', settings: 'Settings' };
 function render() {
   applyTheme();
   const app = $('#app');
   if (!S.setupDone) app.innerHTML = renderSetup();
   else if (!ui.unlocked) app.innerHTML = renderLock();
-  else app.innerHTML = renderTab() + renderTabbar();
+  else if (ui.close) app.innerHTML = renderClose();
+  else app.innerHTML = `<div class="topbar" id="topbar">${TAB_TITLES[ui.tab]}</div>` + renderTab() + renderTabbar();
   afterRender();
 }
 function afterRender() {
   document.querySelectorAll('[data-count]').forEach((el) => {
     const target = Number(el.dataset.count); if (el.dataset.done) return; el.dataset.done = '1';
-    const t0 = performance.now(), dur = 700;
+    const t0 = performance.now(), dur = 750;
     const step = (t) => { const p = Math.min(1, (t - t0) / dur); const e = 1 - Math.pow(1 - p, 3); el.textContent = money(Math.round(target * e)); if (p < 1) requestAnimationFrame(step); };
     requestAnimationFrame(step);
   });
   const am = document.getElementById('d-amount'); if (am) sizeAmount(am);
-  const af = document.querySelector('[data-autofocus]'); if (af && !af.dataset.focused) { af.dataset.focused = '1'; setTimeout(() => af.focus(), 60); }
+  const af = document.querySelector('[data-autofocus]'); if (af && !af.dataset.focused) { af.dataset.focused = '1'; setTimeout(() => af.focus(), 80); }
+  onScroll();
 }
+function onScroll() { const tb = $('#topbar'); if (tb) tb.classList.toggle('show', window.scrollY > 48); }
+window.addEventListener('scroll', onScroll, { passive: true });
 
-/* ---------- keypad (shared by lock, setup, change passcode) ---------- */
+/* money field with a fixed $ sign */
+const moneyField = (attrs, value, cls = '') => `<div class="money-field ${cls}"><span aria-hidden="true">$</span><input inputmode="decimal" autocomplete="off" placeholder="0.00" value="${esc(centsToInput(value))}" ${attrs}></div>`;
+
+/* ---------- keypad (shared by lock, setup, passcode sheets) ---------- */
 function keypad(prefix) {
   const k = (v, label, cls = '') => `<button class="key ${cls}" data-act="${prefix}-key" data-v="${v}" aria-label="${label || v}">${label || v}</button>`;
   return `<div class="keypad">${[1,2,3,4,5,6,7,8,9].map((n) => k(n)).join('')}<span></span>${k(0)}${k('del', 'Delete', 'ghost')}</div>`;
@@ -240,16 +380,19 @@ async function lockKey(v) {
 function unlock() {
   ui.unlocked = true; ui.pin = ''; ui.pinBad = false; ui.pinFails = 0;
   const n = postPaychecks();
-  render();
+  render(); window.scrollTo(0, 0);
   if (n) toast(`${n === 1 ? 'Paycheck' : n + ' paychecks'} added: ${money(S.pay.amount * n, { sign: true })}`);
 }
+let faceBusy = false;
 async function faceUnlock() {
+  if (faceBusy) return; faceBusy = true;
   try { if (await faceIdCheck()) unlock(); }
   catch (e) { toast('Face ID didn’t work. Use your passcode.'); }
+  finally { faceBusy = false; }
 }
 
 /* ---------- setup wizard ---------- */
-const SETUP_STEPS = 7;
+const SETUP_STEPS = 8;
 function renderSetup() {
   const st = ui.setup; const step = st.step;
   const bar = step > 0 ? `<div class="steps">${Array.from({ length: SETUP_STEPS }, (_, i) => `<span class="${i < step ? 'on' : ''}"></span>`).join('')}</div>` : '';
@@ -261,7 +404,8 @@ function renderSetup() {
       <h1 class="title rise">Welcome to LaMonnaie</h1>
       <p class="sub rise" style="font-size:16px;max-width:320px">Your budget, your savings, your rules. Everything stays on this iPhone. No bank connection, no account online.</p>
     </div>
-    <button class="btn" data-act="setup-next">Get started</button>`;
+    <button class="btn" data-act="setup-next">Get started</button>
+    <button class="link-btn" data-act="restore" style="align-self:center">Restore from a backup</button>`;
   } else if (step === 1) {
     body = `<h1 class="title rise">What should we call you?</h1>
       <label class="field rise">Your name<input class="input" id="f-name" value="${esc(S.profile.name)}" placeholder="First name" autocomplete="given-name" data-autofocus></label>
@@ -270,7 +414,7 @@ function renderSetup() {
     const confirming = !!st.pin1;
     body = `<div style="text-align:center;display:flex;flex-direction:column;align-items:center">
       <h1 class="title rise" style="font-size:28px">${confirming ? 'Enter it again' : 'Create a passcode'}</h1>
-      <p class="sub" style="margin-top:6px">${confirming ? 'Just to be sure.' : '6 digits. You’ll use it when Face ID can’t.'}</p>
+      <p class="sub" style="margin-top:6px">${confirming ? 'Just to be sure.' : '6 digits. It unlocks the app and protects your backups.'}</p>
       ${dots(st.pin.length, ui.pinBad)}
       <p class="sub" style="min-height:20px;margin-bottom:10px">${ui.pinBad ? 'They didn’t match. Try again.' : ''}</p>
       ${keypad('setup')}</div>`;
@@ -283,12 +427,12 @@ function renderSetup() {
     ${faceOk ? `<button class="btn" data-act="setup-faceid">Turn on Face ID</button>` : ''}
     <button class="link-btn" data-act="setup-next" style="align-self:center">${faceOk ? 'Not now' : 'Continue'}</button>`;
   } else if (step === 4) {
-    const nextWed = (() => { const d = new Date(); while (d.getDay() !== 3) d.setDate(d.getDate() - 1); return ymd(d); })();
+    const lastWed = (() => { const d = new Date(); while (d.getDay() !== 3) d.setDate(d.getDate() - 1); return ymd(d); })();
     body = `<h1 class="title rise">Your paycheck</h1>
       <p class="sub rise" style="font-size:15px">It’s added as income automatically every other Wednesday.</p>
       <div class="card rise" style="display:flex;flex-direction:column;gap:14px">
-        <label class="field">Take-home amount<input class="input num" id="f-pay" inputmode="decimal" placeholder="$0.00" value="${esc(centsToInput(S.pay.amount))}"></label>
-        <label class="field">Date of one recent payday<input class="input" id="f-anchor" type="date" value="${esc(S.pay.anchor || nextWed)}"></label>
+        <label class="field">Take-home amount${moneyField('id="f-pay"', S.pay.amount)}</label>
+        <label class="field">Date of one recent payday<input class="input" id="f-anchor" type="date" value="${esc(S.pay.anchor || lastWed)}"></label>
         <p class="small sub">Pick a real payday so the app can count every other Wednesday from it.</p>
       </div>
       <div style="flex:1"></div>
@@ -296,7 +440,7 @@ function renderSetup() {
       <button class="link-btn" data-act="setup-next" style="align-self:center">Skip for now</button>`;
   } else if (step === 5) {
     body = `<h1 class="title rise">Pick your categories</h1>
-      <p class="sub rise" style="font-size:15px">Switch on what you use. Tap a name to choose its subcategories.</p>
+      <p class="sub rise" style="font-size:15px">Switch on what you use. Tap a name to choose its subcategories or add your own.</p>
       ${categoryEditor()}
       <button class="btn" data-act="setup-next" style="margin-top:6px">Continue</button>`;
   } else if (step === 6) {
@@ -304,16 +448,32 @@ function renderSetup() {
       <p class="sub rise" style="font-size:15px">How much for each, per month? Leave a box empty for $0. You can change these anytime in Settings.</p>
       ${budgetEditor()}
       <button class="btn" data-act="setup-next" style="margin-top:6px">Continue</button>`;
+  } else if (step === 7) {
+    body = `<h1 class="title rise">Your savings</h1>
+      <p class="sub rise" style="font-size:15px">What’s in each account today? Split your HYSA into buckets so the total matches your bank. You can skip this and add it later.</p>
+      ${savingsStartEditor()}
+      <button class="btn" data-act="setup-savings" style="margin-top:6px">Continue</button>`;
   } else {
     const m = monthSummary(monthOf(today()));
     body = `<div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:14px">
-      <div style="width:84px;height:84px;border-radius:42px;background:#34C759;display:flex;align-items:center;justify-content:center;box-shadow:0 12px 28px rgba(52,199,89,.35)" class="rise"><svg width="42" height="42" viewBox="0 0 24 24" fill="none" stroke="#FFF" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
+      <div style="width:84px;height:84px;border-radius:42px;background:#34C759;display:flex;align-items:center;justify-content:center;box-shadow:0 12px 28px rgba(52,199,89,.35)" class="rise">${I.check}</div>
       <h1 class="title rise">You’re all set${S.profile.name ? ', ' + esc(S.profile.name) : ''}</h1>
-      <p class="sub rise" style="font-size:15px;max-width:320px">Monthly budget: <b class="num">${money(m.budget)}</b>${S.pay.amount ? `<br>Paycheck: <b class="num">${money(S.pay.amount)}</b> every other Wednesday` : ''}</p>
+      <p class="sub rise" style="font-size:15px;max-width:320px;line-height:1.5">Monthly budget: <b class="num">${money(m.budget)}</b>${S.pay.amount ? `<br>Paycheck: <b class="num">${money(S.pay.amount)}</b> every other Wednesday` : ''}<br>Savings: <b class="num">${money(allTotal())}</b></p>
     </div>
     <button class="btn" data-act="setup-finish">Open LaMonnaie</button>`;
   }
   return `<div class="screen plain">${bar}${back}${body}</div>`;
+}
+function savingsStartEditor() {
+  return `<div class="card tight">
+    <div class="between" style="padding:14px 16px 6px"><b>HYSA buckets</b><b class="num" id="hysa-total">${money(hysaTotal())}</b></div>
+    ${buckets().map((b) => `<label class="list-row"><span class="dot" style="background:${b.color}"></span><span class="grow" style="font-size:15px">${esc(b.name)}</span>${moneyField(`data-in="bucket-start" data-id="${b.id}" aria-label="${esc(b.name)}"`, b.balance, 'mini')}</label>`).join('')}
+  </div>
+  <div class="card tight">
+    <label class="list-row"><span class="grow" style="font-size:16px;font-weight:600">Roth IRA</span>${moneyField('id="f-roth"', S.roth.balance, 'mini')}</label>
+    <label class="list-row"><span class="grow" style="font-size:16px;font-weight:600">Fidelity brokerage</span>${moneyField('id="f-fid"', S.fid.balance, 'mini')}</label>
+  </div>
+  <p class="small sub" style="margin:0 4px">Rename, add or remove buckets later in Settings › HYSA buckets.</p>`;
 }
 
 /* category editor (setup + settings) */
@@ -331,9 +491,9 @@ function categoryEditor() {
         </button>
         <button class="switch" role="switch" aria-checked="${c.on}" aria-label="${esc(c.name)}" data-act="cat-toggle" data-id="${c.id}"><span></span></button>
       </div>
-      ${isOpen ? `<div style="padding:0 16px 12px 38px;display:flex;flex-direction:column;gap:2px">
+      ${isOpen ? `<div style="padding:0 16px 12px 38px;display:flex;flex-direction:column;gap:2px;animation:fade .3s both">
         ${c.subs.map((s) => `<div class="between" style="min-height:44px"><span style="font-size:15px">${esc(s.name)}</span>
-          <span class="row">${s.custom ? `<button class="link-btn small" data-act="sub-del" data-cat="${c.id}" data-id="${s.id}" style="color:var(--red);font-size:14px">Remove</button>` : ''}
+          <span class="row">${s.custom ? `<button class="link-btn" data-act="sub-del" data-cat="${c.id}" data-id="${s.id}" style="color:var(--red);font-size:14px">Remove</button>` : ''}
           <button class="switch" role="switch" aria-checked="${s.on}" aria-label="${esc(s.name)}" data-act="sub-toggle" data-cat="${c.id}" data-id="${s.id}"><span></span></button></span></div>`).join('')}
         <div class="row" style="margin-top:6px"><input class="input" id="new-sub-${c.id}" placeholder="New subcategory" style="height:44px;font-size:16px"><button class="btn small" style="width:auto;padding:0 16px" data-act="sub-add" data-cat="${c.id}">Add</button></div>
         ${c.custom ? `<button class="link-btn" data-act="cat-del" data-id="${c.id}" style="color:var(--red);align-self:flex-start">Delete this category</button>` : ''}
@@ -346,18 +506,17 @@ function categoryEditor() {
 function budgetEditor() {
   const cats = activeCats();
   if (!cats.length) return '<div class="card empty">Switch on at least one category first.</div>';
-  const total = cats.reduce((t, c) => t + c.subs.filter((s) => s.on).reduce((a, s) => a + s.budget, 0), 0);
-  return `<div class="card" style="display:flex;justify-content:space-between;align-items:baseline"><span class="sub">Total per month</span><b class="num" id="budget-total" style="font-size:22px">${money(total)}</b></div>
+  return `<div class="card" style="display:flex;justify-content:space-between;align-items:baseline"><span class="sub">Total per month</span><b class="num" id="budget-total" style="font-size:22px">${money(budgetTotal())}</b></div>
   ${cats.map((c) => `<div class="card tight">
     <div class="row" style="padding:14px 16px 6px"><span class="dot" style="background:${c.color}"></span><b>${esc(c.name)}</b></div>
     ${c.subs.filter((s) => s.on).map((s) => `<label class="list-row" style="min-height:50px"><span class="grow" style="font-size:15px">${esc(s.name)}</span>
-      <input class="mini-money num" inputmode="decimal" placeholder="$0" value="${esc(centsToInput(s.budget))}" data-in="budget" data-cat="${c.id}" data-id="${s.id}" aria-label="${esc(c.name + ' ' + s.name)} budget"></label>`).join('')}
+      ${moneyField(`data-in="budget" data-cat="${c.id}" data-id="${s.id}" aria-label="${esc(c.name + ' ' + s.name)} budget"`, s.budget, 'mini')}</label>`).join('') || '<p class="small sub" style="padding:0 16px 14px">No subcategories switched on.</p>'}
   </div>`).join('')}`;
 }
 
 /* ---------- main tabs ---------- */
 function renderTabbar() {
-  const t = (id, label, icon) => `<button class="tab ${ui.tab === id ? 'on' : ''}" data-act="tab" data-id="${id}" aria-label="${label}">${icon}${label}</button>`;
+  const t = (id, label, icon) => `<button class="tab ${ui.tab === id ? 'on' : ''}" data-act="tab" data-id="${id}" aria-label="${label}" ${ui.tab === id ? 'aria-current="page"' : ''}>${icon}${label}</button>`;
   return `<nav class="tabbar" aria-label="Main">${t('home', 'Home', I.home)}${t('budget', 'Budget', I.budget)}
     <button class="tab-add" data-act="add" aria-label="Add expense">${I.plus}</button>${t('savings', 'Savings', I.bank)}${t('settings', 'Settings', I.settings)}</nav>`;
 }
@@ -378,7 +537,7 @@ function txnRow(x) {
   const c = catById(x.catId), s = subById(c, x.subId);
   return `<button class="list-row" data-act="edit" data-id="${x.id}" style="padding-left:0;padding-right:0">
     <span class="txn-icon" style="color:${c ? c.color : 'var(--sub)'}">${esc((c ? c.name : '?').charAt(0))}</span>
-    <span class="grow"><span style="display:block;font-size:15px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.note || (s ? s.name : 'Expense'))}</span><span class="small sub">${esc(c ? c.name : 'Deleted')} · ${esc(s ? s.name : '')} · ${niceDate(x.date)}</span></span>
+    <span class="grow"><span style="display:block;font-size:15px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.note || (s ? s.name : 'Expense'))}</span><span class="small sub">${esc(c ? c.name : 'Deleted')}${s ? ' · ' + esc(s.name) : ''} · ${niceDate(x.date)}</span></span>
     <span class="num" style="font-weight:600">${money(-x.amount)}</span></button>`;
 }
 const sortTxns = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.at || 0) - (a.at || 0));
@@ -386,15 +545,13 @@ const sortTxns = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.at |
 function renderHome() {
   const m = monthOf(today()); const sum = monthSummary(m);
   const pct = sum.budget ? Math.min(100, Math.round(sum.spent / sum.budget * 100)) : 0;
-  const np = nextPayday();
+  const np = nextPayday(); const due = dueMonth();
   const recent = S.txns.slice().sort(sortTxns).slice(0, 8);
   const hour = new Date().getHours();
   const hello = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
   const cats = sum.cats.filter((c) => c.budget || c.spent);
   return `<main class="screen">
-    <div class="rise between" style="align-items:flex-end"><div>
-      <p class="eyebrow">${esc(hello)}${S.profile.name ? ', ' + esc(S.profile.name) : ''}</p>
-      <h1 class="title">${monthName(m)}</h1></div></div>
+    <div class="rise"><p class="eyebrow">${esc(hello)}${S.profile.name ? ', ' + esc(S.profile.name) : ''}</p><h1 class="title">${monthName(m)}</h1></div>
     <section class="card rise">
       <p class="sub">Left to spend this month</p>
       <p class="big num" style="margin:4px 0 14px;color:${sum.left < 0 ? 'var(--red)' : 'inherit'}" data-count="${sum.left}">${money(sum.left)}</p>
@@ -402,13 +559,16 @@ function renderHome() {
       <div class="between small sub" style="margin-top:8px"><span class="num">${money(sum.spent)} spent</span><span class="num">of ${money(sum.budget)}</span></div>
       ${sum.budget === 0 ? `<button class="link-btn" data-act="goto-budgets" style="margin-top:6px;padding:0">Set your monthly budgets ›</button>` : ''}
     </section>
+    ${due ? `<button class="banner rise pressable" data-act="close-start">${I.cal}
+      <span class="grow"><span style="display:block;font-size:16px;font-weight:600">Close out ${monthName(due)}</span><span style="display:block;font-size:13px;opacity:.92">Review, then move leftovers to your HYSA</span></span>
+      <span aria-hidden="true">${I.fwd}</span></button>` : ''}
     <div class="grid2 rise">
       <div class="card" style="padding:16px"><p class="small sub">Next payday</p>
         ${np ? `<p style="font-size:17px;font-weight:600;margin-top:4px">${niceDate(np)}</p><p class="num" style="font-weight:600;color:var(--green);margin-top:2px">${money(S.pay.amount, { sign: true })}</p>`
              : `<button class="link-btn" data-act="goto-pay" style="padding:0">Set paycheck ›</button>`}</div>
-      <div class="card" style="padding:16px"><p class="small sub">Income in ${monthName(m)}</p>
-        <p class="num" style="font-size:17px;font-weight:600;margin-top:4px">${money(incomeIn(m))}</p>
-        <p class="small sub" style="margin-top:2px">Spent ${money(sum.spent, { whole: true })}</p></div>
+      <button class="card pressable" data-act="tab" data-id="savings" style="padding:16px;border:0;text-align:left;width:100%"><p class="small sub">HYSA</p>
+        <p class="num" style="font-size:17px;font-weight:600;margin-top:4px">${money(hysaTotal())}</p>
+        <p class="small" style="margin-top:2px;color:var(--link);font-weight:500">${buckets().length} buckets ›</p></button>
     </div>
     <section class="card rise" style="padding-bottom:6px">
       <div class="between" style="margin-bottom:4px"><h2 class="h2">Categories</h2><button class="link-btn" data-act="tab" data-id="budget">See all</button></div>
@@ -419,14 +579,14 @@ function renderHome() {
         : `<p class="empty">No budgets yet.</p>`}
     </section>
     <section class="card rise">
-      <h2 class="h2" style="margin-bottom:4px">Recent</h2>
+      <div class="between" style="margin-bottom:4px"><h2 class="h2">Recent</h2><span class="small sub">Income this month <b class="num" style="color:var(--green)">${money(incomeIn(m))}</b></span></div>
       ${recent.length ? recent.map(txnRow).join('') : `<p class="empty">Nothing yet. Tap <b>＋</b> to add your first expense.</p>`}
     </section>
   </main>`;
 }
 
 function renderBudget() {
-  const m = ui.budgetMonth; const sum = monthSummary(m);
+  const m = ui.budgetMonth; const sum = monthSummary(m); const closed = m <= S.closedThrough && S.closes[m];
   return `<main class="screen">
     <div class="between rise"><h1 class="title">Budget</h1>
       <div class="row" style="gap:2px;background:var(--track);border-radius:999px;padding:2px">
@@ -438,32 +598,68 @@ function renderBudget() {
       <div><p class="small sub">Spent</p><p class="num" style="font-size:17px;font-weight:700;margin-top:2px">${money(sum.spent, { whole: true })}</p></div>
       <div><p class="small sub">Left</p><p class="num" style="font-size:17px;font-weight:700;margin-top:2px;color:${sum.left < 0 ? 'var(--red)' : 'var(--green)'}">${money(sum.left, { whole: true })}</p></div>
     </div>
-    <p class="small sub" style="margin:0 4px">Tap a category to open it. Tap a line to see its expenses.</p>
+    <p class="small sub" style="margin:0 4px">${closed ? `${monthName(m)} is closed out: ${money(S.closes[m].total)} went to your HYSA.` : 'Tap a category to open it. Tap a line to see its expenses.'}</p>
     ${sum.cats.map((c) => { const open = !!ui.open[c.cat.id]; const p = c.budget ? Math.min(100, Math.round(c.spent / c.budget * 100)) : (c.spent ? 100 : 0); const over = c.left < 0;
       return `<section class="card tight rise">
         <button data-act="toggle-cat" data-id="${c.cat.id}" aria-expanded="${open}" style="width:100%;border:0;background:none;text-align:left;padding:16px;display:flex;flex-direction:column;gap:10px">
           <span class="row" style="width:100%"><span class="dot" style="background:${c.cat.color}"></span><span class="grow" style="font-size:17px;font-weight:600">${esc(c.cat.name)}</span>
-            <span class="num small" style="color:${over ? 'var(--red)' : 'var(--sub)'};font-size:14px">${over ? money(-c.left) + ' over' : money(c.left) + ' left'}</span>
+            <span class="num" style="color:${over ? 'var(--red)' : 'var(--sub)'};font-size:14px">${over ? money(-c.left) + ' over' : money(c.left) + ' left'}</span>
             <span class="sub" style="display:inline-block;transition:transform .3s;transform:rotate(${open ? 90 : 0}deg)">›</span></span>
           <span class="bar" style="display:block;width:100%;height:6px"><span class="bar-fill" style="width:${p}%;background:${over ? 'var(--red)' : c.cat.color}"></span></span>
         </button>
         ${open ? `<div style="padding:0 16px 8px;animation:fade .3s both">
           <div class="btable head"><span>Item</span><span class="r">Budget</span><span class="r">Spent</span><span class="r">Left</span></div>
-          ${c.rows.map((r) => `<button class="sub-row btable" data-act="sub-txns" data-id="${r.sub.id}">
-            <span style="font-weight:500">${esc(r.sub.name)}</span><span class="r sub num">${money(r.budget, { whole: true })}</span><span class="r sub num">${money(r.spent, { whole: true })}</span>
-            <span class="r num" style="font-weight:600;color:${r.left < 0 ? 'var(--red)' : 'var(--text)'}">${money(r.left, { whole: true })}</span></button>`).join('')}
+          ${c.rows.map((r) => { const a = (S.adj[m] && S.adj[m][r.sub.id]) || 0;
+            return `<button class="sub-row btable" data-act="sub-txns" data-id="${r.sub.id}">
+            <span style="font-weight:500">${esc(r.sub.name)}${a ? `<span class="small" style="display:block;color:var(--red);font-weight:400">${money(a)} from last month</span>` : ''}</span><span class="r sub num">${money(r.budget, { whole: true })}</span><span class="r sub num">${money(r.spent, { whole: true })}</span>
+            <span class="r num" style="font-weight:600;color:${r.left < 0 ? 'var(--red)' : 'var(--text)'}">${money(r.left, { whole: true })}</span></button>`; }).join('')}
         </div>` : ''}
       </section>`; }).join('') || '<div class="card empty">No categories switched on. Go to Settings › Categories.</div>'}
   </main>`;
 }
 
 function renderSavings() {
+  const tot = hysaTotal(); const all = allTotal();
+  const acts = S.log.slice().sort((a, b) => (b.at || 0) - (a.at || 0)).slice(0, 12);
+  const bar = tot > 0 ? buckets().filter((b) => b.balance > 0).map((b) => `<span class="bar-fill" style="width:${(b.balance / tot * 100).toFixed(2)}%;background:${b.color}"></span>`).join('') : '';
+  const act = (id, sym, label) => `<button class="action" data-act="money" data-id="${id}"><span>${sym}</span><span>${label}</span></button>`;
   return `<main class="screen">
     <h1 class="title rise">Savings</h1>
-    <section class="hero rise"><p class="sub">Coming in step 2</p>
-      <p style="font-size:24px;font-weight:700;margin-top:6px">HYSA, Roth IRA & Fidelity</p>
-      <p class="sub" style="margin-top:8px;font-size:15px;line-height:1.45">Your HYSA split into buckets, single totals for your Roth IRA and Fidelity, and the month-end close-out that moves leftovers into the right bucket.</p></section>
+    <section class="hero rise">
+      <p class="sub">All accounts</p>
+      <p class="big num" style="font-size:40px;margin:4px 0 14px" data-count="${all}">${money(all)}</p>
+      <div class="grid3" style="position:relative;z-index:1">
+        <div><p class="small sub">HYSA</p><p class="num" style="font-weight:600;margin-top:2px">${money(tot, { whole: true })}</p></div>
+        <div><p class="small sub">Roth IRA</p><p class="num" style="font-weight:600;margin-top:2px">${money(S.roth.balance, { whole: true })}</p></div>
+        <div><p class="small sub">Fidelity</p><p class="num" style="font-weight:600;margin-top:2px">${money(S.fid.balance, { whole: true })}</p></div>
+      </div>
+    </section>
+    <section class="card rise">
+      <div class="between" style="align-items:baseline"><h2 class="h2">HYSA</h2><span class="num" style="font-size:22px;font-weight:700">${money(tot)}</span></div>
+      <button class="link-btn" data-act="check-bank" style="padding:0;font-size:14px">Does this match your bank? Check ›</button>
+      <div class="stackbar" style="margin:10px 0 6px">${bar}</div>
+      ${buckets().map((b) => `<button class="list-row" data-act="bucket" data-id="${b.id}" style="padding-left:0;padding-right:0;min-height:46px">
+        <span class="dot" style="background:${b.color}"></span><span class="grow" style="font-size:15px">${esc(b.name)}${b.general ? ' <span class="pill">Default</span>' : ''}</span>
+        <span class="num" style="font-weight:600;color:${b.balance < 0 ? 'var(--red)' : 'var(--text)'}">${money(b.balance)}</span><span class="chev" aria-hidden="true">›</span></button>`).join('')}
+      <div class="actions" style="margin-top:14px">${act('deposit', '+', 'Deposit')}${act('withdraw', '−', 'Withdraw')}${act('interest', '%', 'Interest')}${act('move', '⇄', 'Move')}${act('toroth', '→', 'To Roth')}</div>
+    </section>
+    ${[['roth', 'Roth IRA', S.roth], ['fid', 'Fidelity brokerage', S.fid]].map(([id, name, a]) => `<section class="card rise between" style="padding:16px 18px">
+      <div><p style="font-size:17px;font-weight:600">${name}</p><p class="small sub" style="margin-top:2px">One total${a.updated ? ' · updated ' + niceDate(a.updated) : ''}</p></div>
+      <div style="text-align:right"><p class="num" style="font-size:17px;font-weight:700">${money(a.balance)}</p><button class="link-btn" data-act="acct-update" data-id="${id}" style="min-height:32px;font-size:15px;padding:0">Update</button></div></section>`).join('')}
+    <section class="card rise" style="padding-bottom:8px">
+      <h2 class="h2" style="margin-bottom:4px">Activity</h2>
+      ${acts.length ? acts.map(logRow).join('') : '<p class="empty">Deposits, withdrawals, interest and month-end sweeps show up here.</p>'}
+    </section>
   </main>`;
+}
+const KIND_LABEL = { start: 'Starting balance', deposit: 'Deposit', withdraw: 'Withdrawal', interest: 'Interest', sweep: 'Month-end sweep', move: 'Moved', toroth: 'To Roth IRA', update: 'Balance update', check: 'Matched to bank', undo: 'Undo close-out', rename: 'Renamed' };
+function logRow(e) {
+  const b = bucketById(e.bucketId); const to = bucketById(e.toId);
+  const where = e.acct === 'roth' ? 'Roth IRA' : e.acct === 'fid' ? 'Fidelity' : e.kind === 'move' ? `${b ? b.name : '?'} → ${to ? to.name : '?'}` : e.kind === 'toroth' ? `from ${b ? b.name : '?'}` : (b ? b.name : 'HYSA');
+  const amt = e.kind === 'move' ? money(e.amount) : money(e.amount, { sign: true });
+  const cls = e.kind === 'move' ? '' : (e.amount < 0 ? 'amt-neg' : 'amt-pos');
+  return `<div class="list-row" style="padding-left:0;padding-right:0;min-height:50px"><span class="grow"><span style="display:block;font-size:15px;font-weight:500">${esc(e.note || KIND_LABEL[e.kind] || e.kind)}</span>
+    <span class="small sub">${esc(KIND_LABEL[e.kind] || '')}${e.note ? '' : ''} · ${esc(where)} · ${niceDate(e.date)}</span></span><span class="num ${cls}" style="font-weight:600">${amt}</span></div>`;
 }
 
 function renderSettings() {
@@ -477,8 +673,9 @@ function renderSettings() {
         <span style="height:8px;width:60%;border-radius:4px;background:${ink}"></span><span style="height:16px;border-radius:5px;background:${card}"></span><span style="height:16px;border-radius:5px;background:${card}"></span></span>
       <span style="font-size:14px;font-weight:600">${label}</span></button>`;
   };
-  const row = (tile, color, label, value, act) => `<button class="list-row" data-act="${act}"><span class="tile" style="background:${color}">${tile}</span><span class="grow" style="font-size:16px">${label}</span><span class="sub num" style="font-size:15px">${value}</span><span class="chev" aria-hidden="true">›</span></button>`;
-  const budgetTotal = activeCats().reduce((t, c) => t + c.subs.filter((s) => s.on).reduce((a, s) => a + s.budget, 0), 0);
+  const row = (tile, color, label, value, act, labelColor) => `<button class="list-row" data-act="${act}"><span class="tile" style="background:${color}">${tile}</span><span class="grow" style="font-size:16px;${labelColor ? 'color:' + labelColor : ''}">${label}</span><span class="sub num" style="font-size:15px">${value}</span><span class="chev" aria-hidden="true">›</span></button>`;
+  const ruleCount = Object.keys(S.sweep).filter((k) => findSub(k)[1] && bucketById(S.sweep[k])).length;
+  const lastClose = S.closes[S.closedThrough];
   return `<main class="screen" style="gap:6px">
     <h1 class="title rise" style="margin-bottom:6px">Settings</h1>
     <div class="rise"><p class="group-label">Appearance</p>
@@ -494,54 +691,113 @@ function renderSettings() {
     <div class="rise"><p class="group-label">Money</p><div class="card tight">
       ${row('$', '#1A7F37', 'Paycheck', S.pay.amount ? money(S.pay.amount, { whole: true }) + ' · biweekly' : 'Set up', 'edit-pay')}
       ${row('C', '#0071E3', 'Categories', activeCats().length + ' on', 'edit-cats')}
-      ${row('B', '#B25000', 'Monthly budgets', money(budgetTotal, { whole: true }), 'edit-budgets')}
+      ${row('B', '#B25000', 'Monthly budgets', money(budgetTotal(), { whole: true }), 'edit-budgets')}
+    </div></div>
+    <div class="rise"><p class="group-label">Savings</p><div class="card tight">
+      ${row('H', '#8E3BBF', 'HYSA buckets', buckets().length, 'edit-buckets')}
+      ${row('→', '#B25000', 'Month-end sweep rules', ruleCount + ' rules', 'edit-sweep')}
+      ${lastClose ? row('↺', '#636366', 'Undo ' + monthName(S.closedThrough) + ' close-out', '', 'undo-close') : ''}
     </div></div>
     <div class="rise"><p class="group-label">Data</p><div class="card tight">
-      <div class="list-row"><span class="tile" style="background:#0071E3">↑</span><span class="grow" style="font-size:16px">Back up & restore</span><span class="sub" style="font-size:14px">Step 2</span></div>
-      <button class="list-row" data-act="erase"><span class="tile" style="background:#D70015">!</span><span class="grow" style="font-size:16px;color:var(--red)">Erase everything</span></button>
+      ${row('↑', '#0071E3', 'Back up to Files / iCloud', S.lastBackup ? niceDate(S.lastBackup) : 'Never', 'backup')}
+      ${row('↓', '#636366', 'Restore from a backup', '', 'restore')}
+      ${row('!', '#D70015', 'Erase everything', '', 'erase', 'var(--red)')}
     </div></div>
-    <p class="small sub" style="text-align:center;margin-top:14px">Everything stays on this iPhone. No bank connection.<br>LaMonnaie ${VERSION}</p>
+    <p class="small sub" style="text-align:center;margin-top:14px;line-height:1.5">Everything stays on this iPhone. No bank connection.<br>LaMonnaie ${VERSION}</p>
   </main>`;
+}
+
+/* ---------- month-end close-out (full screen) ---------- */
+function renderClose() {
+  const c = ui.close; const m = c.m; const r = closeCalc(m);
+  const steps = `<div class="steps">${[1, 2, 3].map((i) => `<span class="${i <= c.step ? 'on' : ''}"></span>`).join('')}</div>`;
+  const head = `<div class="between"><button class="link-btn" data-act="close-exit" style="min-width:64px;text-align:left">${c.step === 4 ? '' : 'Close'}</button><b style="font-size:17px">Close out ${monthName(m)}</b><span style="min-width:64px"></span></div>`;
+  let body = '';
+  if (c.step === 1) {
+    const zero = []; for (const cs of r.sum.cats) for (const row of cs.rows) if (row.budget > 0 && row.spent === 0) zero.push(row);
+    body = `<div class="rise"><h1 class="title" style="font-size:28px">Anything missing?</h1><p class="sub" style="margin-top:6px;font-size:15px">Record any payments you forgot before money moves.</p></div>
+      ${zero.length ? `<section class="card tight rise">${zero.map((row) => `<div class="list-row"><span class="txn-icon" style="color:${row.cat.color}">${esc(row.cat.name.charAt(0))}</span>
+        <span class="grow"><span style="display:block;font-size:16px;font-weight:600">${esc(row.sub.name)}</span><span class="small sub">${esc(row.cat.name)} · nothing logged · ${money(row.budget, { whole: true })} budget</span></span>
+        <button class="chip" data-act="close-add" data-cat="${row.cat.id}" data-id="${row.sub.id}" style="color:var(--link);font-weight:600">Add</button></div>`).join('')}</section>
+        <p class="small sub" style="margin:0 4px">If you didn’t spend on these, that’s fine: their budget becomes leftover.</p>`
+      : `<section class="card rise"><p style="font-size:15px">Every budgeted line has something logged this month.</p></section>`}
+      <button class="chip new" data-act="close-add" style="align-self:flex-start">＋ Add something else</button>
+      <div style="flex:1"></div>
+      <button class="btn" data-act="close-step" data-n="2">Everything’s recorded</button>`;
+  } else if (c.step === 2) {
+    const byBucket = {}; for (const p of r.pos) (byBucket[p.bucket.id] = byBucket[p.bucket.id] || []).push(p);
+    const neg = r.total <= 0;
+    body = `<div class="rise"><h1 class="title" style="font-size:28px">${monthName(m)} leftovers</h1>
+        <p class="sub" style="margin-top:6px;font-size:15px">${neg ? 'You spent more than you budgeted overall.' : 'Overspending is taken off before the sweep.'}</p></div>
+      ${Object.keys(byBucket).length ? `<section class="card rise">${Object.entries(byBucket).map(([bid, list]) => { const b = bucketById(bid);
+        return `<p class="small" style="font-weight:700;margin:6px 0 2px;color:${b.color}">To ${esc(b.name)}</p>${list.map((p) => `<div class="close-row"><span class="grow"><span style="display:block;font-size:15px;font-weight:500">${esc(p.sub.name)}</span><span class="small sub">${esc(p.cat.name)}</span></span><span class="num amt-pos" style="font-weight:600">+${money(p.left)}</span></div>`).join('')}`; }).join('')}</section>` : ''}
+      ${r.over.length ? `<section class="card rise"><p class="small" style="font-weight:700;margin:6px 0 2px;color:var(--red)">Overspent</p>${r.over.map((o) => `<div class="close-row"><span class="grow"><span style="display:block;font-size:15px;font-weight:500">${esc(o.sub.name)}</span><span class="small sub">${esc(o.cat.name)}${neg ? ' · starts ' + monthName(shiftMonth(m, 1)) + ' ' + money(-o.left) + ' lower' : ''}</span></span><span class="num amt-neg" style="font-weight:600">${money(o.left)}</span></div>`).join('')}</section>` : ''}
+      <section class="hero rise" style="display:flex;flex-direction:column;gap:8px">
+        ${neg ? `<p style="font-size:15px;position:relative;z-index:1">Over budget by <b class="num">${money(-r.total)}</b> in total, so nothing moves to your HYSA this month.</p>`
+          : Object.entries(r.perBucket).map(([id, amt]) => `<div class="between" style="font-size:15px"><span>${esc(bucketById(id).name)}</span><b class="num">+${money(amt)}</b></div>`).join('') +
+            `<div style="height:0.5px;background:rgba(255,255,255,.25)"></div><div class="between" style="align-items:baseline"><span>Total to HYSA</span><b class="num" style="font-size:26px">${money(r.total)}</b></div>`}
+      </section>
+      <div style="flex:1"></div>
+      <button class="btn" data-act="close-approve">${neg ? 'Close the month' : 'Approve'}</button>
+      <button class="link-btn" data-act="close-step" data-n="1" style="align-self:center">Back</button>`;
+  } else {
+    const res = c.result; const neg = res.total <= 0; const next = monthName(shiftMonth(m, 1));
+    body = `<div style="flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:12px">
+      <div class="rise" style="width:84px;height:84px;border-radius:42px;background:#34C759;display:flex;align-items:center;justify-content:center;box-shadow:0 12px 28px rgba(52,199,89,.35)">${I.check}</div>
+      <h1 class="title rise" style="font-size:28px">${monthName(m)} closed</h1>
+      <p class="sub rise" style="font-size:15px;max-width:300px;line-height:1.45">${neg ? `Nothing moved. Overspent lines start ${next} lower.` : `Buckets updated with ${money(res.total)}.`} Budgets reset for ${next}. Your HYSA, Roth and Fidelity totals carry over.</p>
+      <section class="card rise" style="width:100%;text-align:left;margin-top:10px"><p style="font-weight:600">Back up while you’re here?</p><p class="small sub" style="margin-top:4px">Saves an encrypted copy to Files / iCloud Drive.</p>
+        <button class="btn small secondary" data-act="backup" style="margin-top:12px">Back up now</button></section>
+    </div>
+    <button class="btn" data-act="close-exit">Done</button>`;
+  }
+  return `<div class="screen plain">${c.step < 4 ? steps : ''}${head}${body}</div>`;
+}
+async function closeApprove() {
+  const m = ui.close.m; const r = closeCalc(m);
+  if (r.total > 0) {
+    const ok = await ask({ title: 'Now move the real money', msg: `This app only tracks numbers. Transfer ${money(r.total)} from your checking account to your HYSA yourself, in your bank’s app.`, ok: 'I’ll transfer it', cancel: 'Not yet' });
+    if (!ok) return;
+  } else {
+    const ok = await ask({ title: 'Close ' + monthName(m) + '?', msg: 'Nothing moves to your HYSA. Each overspent line starts next month lower by the amount it went over.', ok: 'Close month' });
+    if (!ok) return;
+  }
+  ui.close.result = applyClose(m); ui.close.step = 4; render(); window.scrollTo(0, 0);
 }
 
 /* ---------- sheets ---------- */
 function openSheet(kind, data = {}) { ui.sheet = { kind, ...data }; renderSheet(true); }
 function closeSheet() {
   const sh = $('.sheet'); if (!sh) { ui.sheet = null; return; }
-  sh.classList.add('closing'); $('.dim') && ($('.dim').style.opacity = '0');
-  setTimeout(() => { ui.sheet = null; $('#sheet-root').innerHTML = ''; }, 220);
+  sh.classList.add('closing'); const d = $('.dim'); if (d) d.style.opacity = '0';
+  ui.sheet = null;
+  setTimeout(() => { if (!ui.sheet) $('#sheet-root').innerHTML = ''; }, 230);
 }
+const SHEETS = {};
 function renderSheet(fresh) {
   const root = $('#sheet-root'); const s = ui.sheet; if (!s) { root.innerHTML = ''; return; }
-  let html = '';
-  if (s.kind === 'add') html = sheetAdd();
-  else if (s.kind === 'name') html = sheetName();
-  else if (s.kind === 'pay') html = sheetPay();
-  else if (s.kind === 'cats') html = sheetCats();
-  else if (s.kind === 'budgets') html = sheetBudgets();
-  else if (s.kind === 'pin') html = sheetPin();
-  else if (s.kind === 'erase') html = sheetErase();
-  else if (s.kind === 'subtx') html = sheetSubTx();
-  if (fresh || !$('.sheet', root)) root.innerHTML = `<div class="dim" data-act="sheet-close"></div><div class="sheet" role="dialog" aria-modal="true">${html}</div>`;
+  const html = SHEETS[s.kind]();
+  if (fresh || !$('.sheet', root) || $('.sheet.closing', root)) root.innerHTML = `<div class="dim" data-act="sheet-close"></div><div class="sheet" role="dialog" aria-modal="true">${html}</div>`;
   else { const sh = $('.sheet', root); const top = sh.scrollTop; sh.innerHTML = html; sh.scrollTop = top; }
   afterRender();
 }
 const sheetHead = (title, left = 'Cancel', right = '') => `<div class="grabber"></div><div class="between"><button class="link-btn" data-act="sheet-close" style="min-width:64px;text-align:left">${left}</button><h2 style="font-size:17px;font-weight:600;text-align:center">${title}</h2><span style="min-width:64px;text-align:right">${right}</span></div>`;
+const bucketSelect = (id, selected, label) => `<label class="field">${label}<select class="select" id="${id}">${buckets().map((b) => `<option value="${b.id}" ${b.id === selected ? 'selected' : ''}>${esc(b.name)} · ${money(b.balance)}</option>`).join('')}</select></label>`;
 
 /* add / edit expense */
-function newDraft(type = 'expense') {
+function newDraft(type = 'expense', preset = {}) {
   const cats = activeCats(); const last = S.txns.filter((x) => x.type === 'expense').sort(sortTxns)[0];
   const cat = (last && catById(last.catId) && catById(last.catId).on) ? catById(last.catId) : cats[0];
   const sub = cat ? (cat.subs.find((s) => s.on) || cat.subs[0]) : null;
-  return { type, amount: '', catId: cat ? cat.id : null, subId: sub ? sub.id : null, source: 'Side job', date: today(), note: '', editId: null, newMode: null };
+  return { type, amount: '', catId: cat ? cat.id : null, subId: sub ? sub.id : null, source: 'Side job', date: today(), note: '', editId: null, newMode: null, ...preset };
 }
-function sheetAdd() {
+SHEETS.add = () => {
   const d = ui.sheet.d; const income = d.type === 'income';
   const cat = catById(d.catId); const sub = subById(cat, d.subId);
   const cats = activeCats();
   let picker;
   if (income) {
-    picker = `<p class="small sub" style="font-weight:600;margin-bottom:8px">Source</p><div class="chips">${INCOME_SOURCES.map((x) => `<button class="chip ${d.source === x ? 'on' : ''}" data-act="d-source" data-id="${esc(x)}">${esc(x)}</button>`).join('')}</div>`;
+    picker = `<p class="small sub" style="font-weight:600;margin-bottom:8px">Source</p><div class="chips" style="padding-right:18px">${INCOME_SOURCES.map((x) => `<button class="chip ${d.source === x ? 'on' : ''}" data-act="d-source" data-id="${esc(x)}">${esc(x)}</button>`).join('')}</div>`;
   } else {
     const newRow = (what) => `<div class="row" style="margin-top:10px;padding-right:18px"><input class="input" id="d-new" placeholder="${what === 'cat' ? 'New category name' : 'New subcategory in ' + esc(cat ? cat.name : '')}" style="height:44px;font-size:16px" data-autofocus>
       <button class="btn small" style="width:auto;padding:0 14px" data-act="d-new-save">Add</button><button class="link-btn" data-act="d-new-cancel">Cancel</button></div>`;
@@ -562,11 +818,11 @@ function sheetAdd() {
       <div class="money-input" style="color:${income ? 'var(--green)' : 'var(--text)'}"><span>$</span><input id="d-amount" class="num" inputmode="decimal" placeholder="0" value="${esc(d.amount)}" data-in="d-amount" ${d.editId ? '' : 'data-autofocus'} autocomplete="off"></div></div>
     <div class="card" style="padding:16px 0 16px 16px">${picker}</div>
     <div class="card tight">
-      <label class="list-row"><span class="grow">Date</span><input type="date" class="input" style="width:auto;height:38px;font-size:15px;background:var(--soft);border:0" value="${esc(d.date)}" data-in="d-date"></label>
+      <label class="list-row"><span class="grow">Date</span><input type="date" class="input" style="width:auto;height:38px;background:var(--soft);border:0" value="${esc(d.date)}" data-in="d-date"></label>
       <label class="list-row"><span>Note</span><input class="grow" placeholder="Optional (store, what for)" value="${esc(d.note)}" data-in="d-note" style="border:0;background:transparent;font:inherit;font-size:16px;text-align:right;color:var(--text);min-width:0"></label>
     </div>
     <button class="btn" data-act="d-save" id="d-save" ${can ? '' : 'disabled'}>${d.editId ? 'Save changes' : (income ? 'Save income' : 'Save expense')}</button>`;
-}
+};
 function saveDraft() {
   const d = ui.sheet.d; const amount = toCents(d.amount);
   if (amount <= 0) return toast('Enter an amount');
@@ -574,54 +830,118 @@ function saveDraft() {
     ? { type: 'income', amount, source: d.source, date: d.date || today(), note: d.note.trim() }
     : { type: 'expense', amount, catId: d.catId, subId: d.subId, date: d.date || today(), note: d.note.trim() };
   if (x.type === 'expense' && !(catById(x.catId) && subById(catById(x.catId), x.subId))) return toast('Pick a subcategory');
-  if (d.editId) { const i = S.txns.findIndex((t) => t.id === d.editId); if (i >= 0) S.txns[i] = { ...S.txns[i], ...x, auto: false }; }
-  else S.txns.push({ id: uid(), at: Date.now(), ...x });
+  const old = d.editId && S.txns.find((t) => t.id === d.editId);
+  if (old) Object.assign(old, x, { auto: false }); else S.txns.push({ id: uid(), at: Date.now(), ...x });
   save(); closeSheet(); render();
+  const closedMonth = monthOf(x.date) <= S.closedThrough && S.closes[monthOf(x.date)];
+  if (closedMonth) return toast(`Saved. ${monthName(monthOf(x.date))} is already closed out, so its sweep won’t change.`);
   if (x.type === 'income') toast(`Added ${money(amount, { sign: true })} income`);
-  else { const c = catById(x.catId); const s = subById(c, x.subId); const left = subBudget(s, monthOf(x.date)) - spentIn(monthOf(x.date), (t) => t.subId === s.id);
+  else { const c = catById(x.catId); const s = subById(c, x.subId); const mm = monthOf(x.date); const left = subBudget(s, mm) - spentIn(mm, (t) => t.subId === s.id);
     toast(`${money(amount)} · ${s.name}: ${left < 0 ? money(-left) + ' over' : money(left) + ' left'}`); }
 }
 
-function sheetName() {
-  return `${sheetHead('Your name', 'Cancel', '<button class="link-btn" data-act="name-save" style="font-weight:600">Save</button>')}
+SHEETS.name = () => `${sheetHead('Your name', 'Cancel', '<button class="link-btn" data-act="name-save" style="font-weight:600">Save</button>')}
     <label class="field">Name<input class="input" id="f-name" value="${esc(S.profile.name)}" data-autofocus></label>`;
-}
-function sheetPay() {
+SHEETS.pay = () => {
   const np = nextPayday();
   return `${sheetHead('Paycheck', 'Cancel', '<button class="link-btn" data-act="pay-save" style="font-weight:600">Save</button>')}
     <div class="card" style="display:flex;flex-direction:column;gap:14px">
-      <label class="field">Take-home amount<input class="input num" id="f-pay" inputmode="decimal" value="${esc(centsToInput(S.pay.amount))}" placeholder="$0.00"></label>
+      <label class="field">Take-home amount${moneyField('id="f-pay"', S.pay.amount)}</label>
       <label class="field">Date of one real payday<input class="input" id="f-anchor" type="date" value="${esc(S.pay.anchor || today())}"></label>
     </div>
-    <p class="small sub" style="margin:0 4px">Paychecks are added every 14 days from that date. A new amount applies to paychecks from now on; past ones stay as they were.${np ? ' Next: ' + niceDate(np) + '.' : ''}</p>`;
-}
-function sheetCats() { return `${sheetHead('Categories', 'Done')}${categoryEditor()}`; }
-function sheetBudgets() { return `${sheetHead('Monthly budgets', 'Done')}<p class="small sub" style="margin:0 4px">Each resets on the 1st of the month.</p>${budgetEditor()}`; }
-function sheetPin() {
+    <p class="small sub" style="margin:0 4px">Paychecks are added every 14 days from that date. A new amount applies from the next paycheck; past ones stay as they were.${np ? ' Next: ' + niceDate(np) + '.' : ''}</p>`;
+};
+SHEETS.cats = () => `${sheetHead('Categories', 'Done')}${categoryEditor()}`;
+SHEETS.budgets = () => `${sheetHead('Monthly budgets', 'Done')}<p class="small sub" style="margin:0 4px">Each resets on the 1st of the month.</p>${budgetEditor()}`;
+SHEETS.pin = () => {
   const p = ui.sheet;
-  const titles = { old: 'Enter current passcode', new1: 'Enter a new passcode', new2: 'Enter it again' };
-  return `${sheetHead('Change passcode')}
-    <div style="text-align:center"><p style="font-size:18px;font-weight:600;margin-top:8px">${titles[p.stage]}</p>${dots(p.pin.length, p.bad)}
-    <p class="sub" style="min-height:20px;margin-bottom:10px">${p.bad ? (p.stage === 'old' ? 'Wrong passcode' : 'They didn’t match') : ''}</p>${keypad('cp')}</div>`;
-}
-function sheetErase() {
-  return `${sheetHead('Erase everything')}
-    <p class="warn">This deletes every expense, budget and setting on this iPhone. It can’t be undone.</p>
+  const titles = { old: 'Enter current passcode', new1: 'Enter a new passcode', new2: 'Enter it again', backup: 'Enter your passcode', restore: 'Passcode for this backup' };
+  const sub = { backup: 'The backup is locked with it.', restore: 'The passcode you had when you made the backup.' };
+  return `${sheetHead(p.title || 'Passcode')}
+    <div style="text-align:center"><p style="font-size:18px;font-weight:600;margin-top:8px">${titles[p.stage]}</p>${sub[p.stage] ? `<p class="small sub" style="margin-top:4px">${sub[p.stage]}</p>` : ''}${dots(p.pin.length, p.bad)}
+    <p class="sub" style="min-height:20px;margin-bottom:10px">${p.bad ? (p.stage === 'new1' ? 'They didn’t match' : 'Wrong passcode') : (p.busy ? 'Working…' : '')}</p>${keypad('pk')}</div>`;
+};
+SHEETS.erase = () => `${sheetHead('Erase everything')}
+    <p class="warn">This deletes every expense, budget, savings balance and setting on this iPhone. It can’t be undone. Back up first if you might want it later.</p>
     <label class="field">Type ERASE to confirm<input class="input" id="f-erase" autocapitalize="characters" autocomplete="off"></label>
     <button class="btn danger" data-act="erase-confirm">Erase everything</button>`;
-}
-function sheetSubTx() {
+SHEETS.subtx = () => {
   const [c, s] = findSub(ui.sheet.subId); const m = ui.budgetMonth;
   const list = S.txns.filter((x) => x.type === 'expense' && x.subId === ui.sheet.subId && monthOf(x.date) === m).sort(sortTxns);
-  const b = s ? subBudget(s, m) : 0, sp = list.reduce((t, x) => t + x.amount, 0);
+  const b = s && c.on && s.on ? subBudget(s, m) : 0, sp = list.reduce((t, x) => t + x.amount, 0);
   return `${sheetHead(esc(s ? s.name : ''), 'Done')}
     <div class="card grid3" style="padding:16px"><div><p class="small sub">Budget</p><b class="num">${money(b)}</b></div><div><p class="small sub">Spent</p><b class="num">${money(sp)}</b></div><div><p class="small sub">Left</p><b class="num" style="color:${b - sp < 0 ? 'var(--red)' : 'var(--green)'}">${money(b - sp)}</b></div></div>
     <div class="card" style="padding:4px 16px">${list.length ? list.map(txnRow).join('') : `<p class="empty">No expenses in ${esc(c ? c.name : '')} › ${esc(s ? s.name : '')} for ${monthName(m)}.</p>`}</div>`;
-}
+};
+
+/* savings sheets */
+const MONEY_TITLES = { deposit: 'Deposit to HYSA', withdraw: 'Withdraw from HYSA', interest: 'Add interest', move: 'Move between buckets', toroth: 'Move HYSA → Roth IRA' };
+SHEETS.money = () => {
+  const k = ui.sheet.mk; const gen = generalBucket();
+  const from = ui.sheet.from || (k === 'interest' ? S.hysa.interestTo : gen.id);
+  let fields = '';
+  if (k === 'move') fields = bucketSelect('m-from', from, 'From') + bucketSelect('m-to', ui.sheet.to || (buckets().find((b) => b.id !== from) || gen).id, 'To');
+  else fields = bucketSelect('m-from', from, k === 'deposit' || k === 'interest' ? 'Into bucket' : 'From bucket');
+  const hint = { deposit: 'Use this for money you add to your HYSA yourself, outside the month-end sweep.', withdraw: 'Pick the bucket you’re spending from, so you always know where money left.', interest: 'Interest from your bank statement.', move: 'Only changes how your HYSA is split. Nothing moves at the bank.', toroth: 'Takes it out of a bucket and adds it to your Roth IRA total.' }[k];
+  return `${sheetHead(MONEY_TITLES[k], 'Cancel', '<button class="link-btn" data-act="money-save" style="font-weight:600">Save</button>')}
+    <div class="card" style="display:flex;flex-direction:column;gap:14px">
+      <label class="field">Amount${moneyField('id="m-amt" data-autofocus', 0)}</label>
+      ${fields}
+      <label class="field">Date<input class="input" id="m-date" type="date" value="${today()}"></label>
+      <label class="field">Note<input class="input" id="m-note" placeholder="Optional"></label>
+    </div>
+    <p class="small sub" style="margin:0 4px">${hint}${k !== 'move' && k !== 'interest' ? ' Remember to make the real transfer in your bank’s app too.' : ''}</p>`;
+};
+SHEETS.acct = () => {
+  const id = ui.sheet.acct; const a = S[id]; const name = id === 'roth' ? 'Roth IRA' : 'Fidelity brokerage';
+  return `${sheetHead(name, 'Cancel', '<button class="link-btn" data-act="acct-save" style="font-weight:600">Save</button>')}
+    <div class="card" style="display:flex;flex-direction:column;gap:14px">
+      <p class="sub">Now: <b class="num" style="color:var(--text)">${money(a.balance)}</b></p>
+      <label class="field">Current balance from ${id === 'roth' ? 'your Roth IRA' : 'Fidelity'}${moneyField('id="a-bal" data-autofocus', a.balance)}</label>
+    </div>
+    <p class="small sub" style="margin:0 4px">Type the total you see in the account. The app records the change as a balance update.</p>`;
+};
+SHEETS.check = () => {
+  const diff = ui.sheet.diff;
+  return `${sheetHead('Check against bank', 'Cancel')}
+    <div class="card" style="display:flex;flex-direction:column;gap:14px">
+      <p class="sub">LaMonnaie says: <b class="num" style="color:var(--text)">${money(hysaTotal())}</b></p>
+      <label class="field">HYSA balance in your bank app${moneyField('id="c-bal" data-in="check" data-autofocus', ui.sheet.bal || 0)}</label>
+      <p id="c-diff" style="font-size:15px;font-weight:600">${diffText(diff)}</p>
+      ${bucketSelect('c-bucket', generalBucket().id, 'Put the difference in')}
+    </div>
+    <button class="btn" data-act="check-save">Match my bank</button>`;
+};
+const diffText = (d) => d === undefined || d === null ? '' : d === 0 ? '✓ They match.' : `Bank is ${money(Math.abs(d))} ${d > 0 ? 'higher' : 'lower'}.`;
+SHEETS.bucket = () => {
+  const b = bucketById(ui.sheet.id); if (!b) return sheetHead('Bucket', 'Done');
+  const list = S.log.filter((e) => e.acct === 'hysa' && (e.bucketId === b.id || e.toId === b.id)).sort((x, y) => (y.at || 0) - (x.at || 0)).slice(0, 30);
+  return `${sheetHead(esc(b.name), 'Done')}
+    <section class="card" style="text-align:center"><p class="sub">Balance</p><p class="big num" style="font-size:36px">${money(b.balance)}</p></section>
+    <div class="grid2"><button class="btn small secondary" data-act="money" data-id="deposit" data-from="${b.id}">Deposit</button><button class="btn small secondary" data-act="money" data-id="withdraw" data-from="${b.id}">Withdraw</button></div>
+    <section class="card" style="padding:4px 16px">${list.length ? list.map((e) => { if (e.kind === 'move' && e.toId === b.id) e = { ...e, amount: e.amount, kind: 'move' }; return logRow(e); }).join('') : '<p class="empty">No activity yet.</p>'}</section>`;
+};
+SHEETS.buckets = () => `${sheetHead('HYSA buckets', 'Done')}
+  <p class="small sub" style="margin:0 4px">Rename by editing the name. A bucket can be removed when it’s empty. The default bucket gets leftovers with no rule and can’t be removed.</p>
+  <section class="card tight">${buckets().map((b) => `<div class="list-row"><span class="dot" style="background:${b.color}"></span>
+    <input class="grow" value="${esc(b.name)}" data-in="bucket-name" data-id="${b.id}" aria-label="Bucket name" style="border:0;background:transparent;font:inherit;font-size:16px;color:var(--text);min-width:0">
+    <span class="num sub" style="font-size:14px">${money(b.balance, { whole: true })}</span>
+    ${b.general ? '<span class="pill">Default</span>' : `<button class="link-btn" data-act="bucket-del" data-id="${b.id}" style="color:var(--red);font-size:14px">Remove</button>`}</div>`).join('')}
+    <div class="row" style="padding:12px 16px;border-top:0.5px solid var(--line)"><input class="input" id="new-bucket" placeholder="New bucket" style="height:44px;font-size:16px"><button class="btn small" style="width:auto;padding:0 16px" data-act="bucket-add">Add</button></div></section>
+  <label class="field" style="margin:0 4px">Interest goes to<select class="select" data-in="interest-to">${buckets().map((b) => `<option value="${b.id}" ${b.id === S.hysa.interestTo ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>`;
+SHEETS.sweep = () => {
+  const gen = generalBucket();
+  return `${sheetHead('Month-end sweep rules', 'Done')}
+  <p class="small sub" style="margin:0 4px">At month end, each line’s leftover goes to the bucket you pick here. Anything without a rule goes to ${esc(gen.name)}.</p>
+  ${activeCats().map((c) => { const subs = c.subs.filter((s) => s.on); if (!subs.length) return '';
+    return `<section class="card tight"><div class="row" style="padding:14px 16px 6px"><span class="dot" style="background:${c.color}"></span><b>${esc(c.name)}</b></div>
+    ${subs.map((s) => `<label class="list-row"><span class="grow" style="font-size:15px">${esc(s.name)}</span><select class="select mini" data-in="sweep" data-id="${s.id}">
+      ${buckets().map((b) => `<option value="${b.id}" ${(S.sweep[s.id] || gen.id) === b.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}</select></label>`).join('')}</section>`; }).join('')}`;
+};
 
 /* ---------- actions ---------- */
 const A = {
-  'tab': (el) => { ui.tab = el.dataset.id; if (ui.tab === 'budget') ui.budgetMonth = ui.budgetMonth || monthOf(today()); render(); window.scrollTo(0, 0); },
+  'tab': (el) => { ui.tab = el.dataset.id; if (ui.tab === 'budget') ui.budgetMonth = monthOf(today()); render(); window.scrollTo(0, 0); },
   'add': () => { if (!activeCats().length) { toast('Switch on a category in Settings first'); return; } openSheet('add', { d: newDraft() }); },
   'edit': (el) => { const x = S.txns.find((t) => t.id === el.dataset.id); if (!x) return;
     const d = { ...newDraft(x.type), type: x.type, amount: centsToInput(x.amount), date: x.date, note: x.auto ? '' : (x.note || ''), editId: x.id };
@@ -636,7 +956,7 @@ const A = {
   'goto-pay': () => openSheet('pay'),
 
   /* draft */
-  'd-type': (el) => { const d = ui.sheet.d; d.type = el.dataset.id; renderSheet(); },
+  'd-type': (el) => { ui.sheet.d.type = el.dataset.id; renderSheet(); },
   'd-cat': (el) => { const d = ui.sheet.d; d.catId = el.dataset.id; const c = catById(d.catId); const s = c.subs.find((x) => x.on); d.subId = s ? s.id : null; d.newMode = null; renderSheet(); },
   'd-sub': (el) => { ui.sheet.d.subId = el.dataset.id; renderSheet(); },
   'd-source': (el) => { ui.sheet.d.source = el.dataset.id; renderSheet(); },
@@ -655,10 +975,10 @@ const A = {
     d.newMode = null; save(); renderSheet();
   },
   'd-save': () => saveDraft(),
-  'd-delete': () => {
-    const d = ui.sheet.d; if (!confirm('Delete this ' + (d.type === 'income' ? 'income' : 'expense') + '?')) return;
-    const x = S.txns.find((t) => t.id === d.editId);
-    S.txns = S.txns.filter((t) => t.id !== d.editId); save(); closeSheet(); render(); toast('Deleted ' + (x ? money(x.amount) : ''));
+  'd-delete': async () => {
+    const d = ui.sheet.d; const x = S.txns.find((t) => t.id === d.editId);
+    if (!(await ask({ title: 'Delete this ' + (d.type === 'income' ? 'income' : 'expense') + '?', msg: x ? money(x.amount) + ' on ' + niceDate(x.date) : '', ok: 'Delete', danger: true }))) return;
+    S.txns = S.txns.filter((t) => t.id !== d.editId); save(); closeSheet(); render(); toast('Deleted');
   },
 
   /* lock */
@@ -680,12 +1000,21 @@ const A = {
     }
   },
   'setup-faceid': async () => { try { await faceIdRegister(); toast('Face ID is on'); A['setup-next'](); } catch (e) { toast('Face ID wasn’t set up. You can try again in Settings.'); } },
-  'setup-pay': () => {
-    S.pay.amount = toCents($('#f-pay').value); S.pay.anchor = $('#f-anchor').value || '';
-    if (S.pay.anchor && parseYmd(S.pay.anchor).getDay() !== 3 && !confirm('That date isn’t a Wednesday. Use it anyway?')) return;
+  'setup-pay': async () => {
+    const amount = toCents($('#f-pay').value), anchor = $('#f-anchor').value || '';
+    if (anchor && parseYmd(anchor).getDay() !== 3 && !(await ask({ title: 'That’s not a Wednesday', msg: 'Paychecks will be added every 14 days from ' + niceDate(anchor) + '.', ok: 'Use it anyway' }))) return;
+    S.pay.amount = amount; S.pay.anchor = anchor; save(); A['setup-next']();
+  },
+  'setup-savings': () => {
+    S.roth.balance = toCents($('#f-roth').value); S.fid.balance = toCents($('#f-fid').value);
+    if (S.roth.balance) S.roth.updated = today(); if (S.fid.balance) S.fid.updated = today();
+    S.log = S.log.filter((e) => e.kind !== 'start');
+    for (const b of buckets()) if (b.balance) logEntry({ acct: 'hysa', kind: 'start', bucketId: b.id, amount: b.balance });
+    if (S.roth.balance) logEntry({ acct: 'roth', kind: 'start', amount: S.roth.balance });
+    if (S.fid.balance) logEntry({ acct: 'fid', kind: 'start', amount: S.fid.balance });
     save(); A['setup-next']();
   },
-  'setup-finish': () => { S.setupDone = true; save(); ui.unlocked = true; ui.tab = 'home'; const n = postPaychecks(); render(); if (n) toast(`${n === 1 ? 'Paycheck' : n + ' paychecks'} added`); },
+  'setup-finish': () => { S.setupDone = true; save(); ui.unlocked = true; ui.tab = 'home'; const n = postPaychecks(); render(); window.scrollTo(0, 0); if (n) toast(`${n === 1 ? 'Paycheck' : n + ' paychecks'} added`); },
 
   /* category editor */
   'cat-open': (el) => { ui.setup.openCat = ui.setup.openCat === el.dataset.id ? null : el.dataset.id; const c = catById(el.dataset.id); if (c && !c.on) { c.on = true; save(); } refresh(); },
@@ -696,14 +1025,15 @@ const A = {
     c.subs.push({ id: uid(), name, on: true, budget: 0, custom: true }); save(); refresh(); },
   'sub-del': (el) => { const c = catById(el.dataset.cat); const used = S.txns.some((x) => x.subId === el.dataset.id);
     if (used) { subById(c, el.dataset.id).on = false; toast('It has expenses, so it was switched off instead'); }
-    else c.subs = c.subs.filter((s) => s.id !== el.dataset.id);
+    else { c.subs = c.subs.filter((s) => s.id !== el.dataset.id); delete S.sweep[el.dataset.id]; }
     save(); refresh(); },
   'cat-add': () => { const inp = $('#new-cat'); const name = (inp.value || '').trim(); if (!name) return;
     if (S.cats.some((c) => c.name.toLowerCase() === name.toLowerCase())) return toast('Already there');
     const c = { id: uid(), name, color: PALETTE[S.cats.length % PALETTE.length], on: true, custom: true, subs: [] };
     S.cats.push(c); ui.setup.openCat = c.id; save(); refresh(); toast('Added. Now add its subcategories.'); },
-  'cat-del': (el) => { const id = el.dataset.id; if (S.txns.some((x) => x.catId === id)) { catById(id).on = false; toast('It has expenses, so it was switched off instead'); }
-    else if (confirm('Delete this category?')) S.cats = S.cats.filter((c) => c.id !== id);
+  'cat-del': async (el) => { const id = el.dataset.id;
+    if (S.txns.some((x) => x.catId === id)) { catById(id).on = false; toast('It has expenses, so it was switched off instead'); }
+    else if (await ask({ title: 'Delete ' + catById(id).name + '?', ok: 'Delete', danger: true })) S.cats = S.cats.filter((c) => c.id !== id);
     save(); refresh(); },
 
   /* settings */
@@ -711,52 +1041,158 @@ const A = {
   'edit-name': () => openSheet('name'),
   'name-save': () => { S.profile.name = ($('#f-name').value || '').trim(); save(); closeSheet(); render(); },
   'edit-pay': () => openSheet('pay'),
-  'pay-save': () => {
+  'pay-save': async () => {
     const amount = toCents($('#f-pay').value); const anchor = $('#f-anchor').value || '';
-    if (anchor && parseYmd(anchor).getDay() !== 3 && !confirm('That date isn’t a Wednesday. Use it anyway?')) return;
-    if (anchor !== S.pay.anchor) { S.pay.posted = S.txns.filter((x) => x.auto).map((x) => x.date); }
+    if (anchor && parseYmd(anchor).getDay() !== 3 && !(await ask({ title: 'That’s not a Wednesday', msg: 'Paychecks will be added every 14 days from ' + niceDate(anchor) + '.', ok: 'Use it anyway' }))) return;
+    if (anchor !== S.pay.anchor) S.pay.posted = S.txns.filter((x) => x.auto).map((x) => x.date);
     S.pay.amount = amount; S.pay.anchor = anchor; save(); closeSheet(); const n = postPaychecks(); render(); toast(n ? 'Saved. Paycheck added.' : 'Paycheck saved');
   },
   'edit-cats': () => { ui.setup.openCat = null; openSheet('cats'); },
   'edit-budgets': () => openSheet('budgets'),
+  'edit-buckets': () => openSheet('buckets'),
+  'edit-sweep': () => openSheet('sweep'),
   'faceid-toggle': async () => {
-    if (S.faceId) { if (confirm('Turn off Face ID? You’ll use your passcode to unlock.')) { S.faceId = null; save(); render(); } return; }
+    if (S.faceId) { if (await ask({ title: 'Turn off Face ID?', msg: 'You’ll use your passcode to unlock.', ok: 'Turn off' })) { S.faceId = null; save(); render(); } return; }
     if (!faceOk) return toast('Face ID works once the app is installed on your iPhone');
     try { await faceIdRegister(); toast('Face ID is on'); render(); } catch (e) { toast('Face ID wasn’t set up'); }
   },
-  'change-pin': () => openSheet('pin', { stage: 'old', pin: '', first: '', bad: false }),
-  'cp-key': async (el) => {
-    const p = ui.sheet; const v = el.dataset.v; p.bad = false;
+  'change-pin': () => openSheet('pin', { stage: 'old', pin: '', first: '', bad: false, title: 'Change passcode', purpose: 'change' }),
+  'pk-key': async (el) => {
+    const p = ui.sheet; if (!p || p.busy) return; const v = el.dataset.v; p.bad = false;
     if (v === 'del') p.pin = p.pin.slice(0, -1); else if (p.pin.length < 6) p.pin += v;
     renderSheet();
     if (p.pin.length < 6) return;
-    if (p.stage === 'old') { if (await checkPin(p.pin)) { p.stage = 'new1'; p.pin = ''; } else { p.pin = ''; p.bad = true; } }
-    else if (p.stage === 'new1') { p.first = p.pin; p.pin = ''; p.stage = 'new2'; }
-    else { if (p.pin === p.first) { await setPin(p.pin); closeSheet(); toast('Passcode changed'); return; } p.stage = 'new1'; p.pin = ''; p.first = ''; p.bad = true; }
-    setTimeout(renderSheet, 120);
+    const pin = p.pin;
+    if (p.purpose === 'change') {
+      if (p.stage === 'old') { if (await checkPin(pin)) { p.stage = 'new1'; p.pin = ''; } else { p.pin = ''; p.bad = true; } }
+      else if (p.stage === 'new1') { p.first = pin; p.pin = ''; p.stage = 'new2'; }
+      else { if (pin === p.first) { await setPin(pin); closeSheet(); toast('Passcode changed. New backups use it.'); return; } p.stage = 'new1'; p.pin = ''; p.first = ''; p.bad = true; }
+      return setTimeout(renderSheet, 120);
+    }
+    if (p.purpose === 'backup') {
+      if (!(await checkPin(pin))) { p.pin = ''; p.bad = true; return renderSheet(); }
+      p.busy = true; renderSheet();
+      try { const text = await makeBackup(pin); closeSheet(); const ok = await shareBackup(text);
+        if (ok) { S.lastBackup = today(); save(); render(); toast('Backup ready. Save it to Files › iCloud Drive.'); } }
+      catch (e) { toast('Backup didn’t work'); closeSheet(); }
+      return;
+    }
+    if (p.purpose === 'restore') {
+      p.busy = true; renderSheet();
+      try {
+        const data = await readBackup(p.text, pin);
+        closeSheet();
+        const ok = await ask({ title: 'Replace everything with this backup?', msg: `Backup from ${p.created ? new Date(p.created).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' }) : 'earlier'}. What’s on this iPhone now will be replaced.`, ok: 'Restore', danger: true });
+        if (!ok) return;
+        S = data; S.faceId = null; S.setupDone = true; save();
+        ui.unlocked = true; ui.tab = 'home'; ui.close = null; render(); window.scrollTo(0, 0);
+        toast('Restored. Turn Face ID back on in Settings.');
+      } catch (e) { p.busy = false; p.pin = ''; p.bad = true; renderSheet(); }
+    }
   },
   'lock-now': () => { ui.unlocked = false; render(); },
+  'backup': () => openSheet('pin', { stage: 'backup', pin: '', bad: false, title: 'Back up', purpose: 'backup' }),
+  'restore': () => { const f = $('#restore-file'); f.value = ''; f.click(); },
   'erase': () => openSheet('erase'),
   'erase-confirm': () => {
     if (($('#f-erase').value || '').trim().toUpperCase() !== 'ERASE') return toast('Type ERASE to confirm');
-    localStorage.removeItem(STORE_KEY); S = freshState(); ui.unlocked = false; ui.setup = { step: 0, pin1: '', pin: '', openCat: null }; ui.tab = 'home';
+    localStorage.removeItem(STORE_KEY); S = freshState(); ui.unlocked = false; ui.close = null; ui.setup = { step: 0, pin1: '', pin: '', openCat: null }; ui.tab = 'home';
     closeSheet(); render(); toast('Everything was erased');
-  }
+  },
+  'undo-close': async () => {
+    const m = S.closedThrough;
+    if (!(await ask({ title: 'Undo ' + monthName(m) + ' close-out?', msg: 'The bucket amounts it added are taken back out, and any lower budgets it set for next month go back to normal. If you already moved real money, move it back in your bank too.', ok: 'Undo', danger: true }))) return;
+    undoLastClose(); render(); toast(monthName(m) + ' is open again');
+  },
+
+  /* savings */
+  'money': (el) => { const k = el.dataset.id; if (k === 'move' && buckets().length < 2) return toast('Add a second bucket first'); openSheet('money', { mk: k, from: el.dataset.from }); },
+  'money-save': async () => {
+    const k = ui.sheet.mk; const amt = toCents($('#m-amt').value); if (amt <= 0) return toast('Enter an amount');
+    const from = bucketById($('#m-from').value); const date = $('#m-date').value || today(); const note = ($('#m-note').value || '').trim();
+    if (k === 'move') {
+      const to = bucketById($('#m-to').value); if (!to || to.id === from.id) return toast('Pick two different buckets');
+      if (amt > from.balance && !(await ask({ title: 'More than ' + from.name + ' has', msg: from.name + ' would go below $0.', ok: 'Move anyway' }))) return;
+      from.balance -= amt; to.balance += amt; logEntry({ acct: 'hysa', kind: 'move', bucketId: from.id, toId: to.id, amount: amt, date, note });
+    } else if (k === 'withdraw' || k === 'toroth') {
+      if (amt > from.balance && !(await ask({ title: 'More than ' + from.name + ' has', msg: from.name + ' would go below $0.', ok: 'Continue anyway' }))) return;
+      from.balance -= amt; logEntry({ acct: 'hysa', kind: k, bucketId: from.id, amount: -amt, date, note });
+      if (k === 'toroth') { S.roth.balance += amt; S.roth.updated = date; logEntry({ acct: 'roth', kind: 'toroth', bucketId: from.id, amount: amt, date, note }); }
+    } else {
+      from.balance += amt; logEntry({ acct: 'hysa', kind: k, bucketId: from.id, amount: amt, date, note });
+    }
+    save(); closeSheet(); render();
+    toast({ deposit: 'Deposit recorded', withdraw: 'Withdrawal recorded', interest: 'Interest added', move: 'Moved', toroth: 'Added to your Roth IRA' }[k]);
+  },
+  'acct-update': (el) => openSheet('acct', { acct: el.dataset.id }),
+  'acct-save': () => {
+    const id = ui.sheet.acct; const bal = toCents($('#a-bal').value); const delta = bal - S[id].balance;
+    S[id].balance = bal; S[id].updated = today(); if (delta) logEntry({ acct: id, kind: 'update', amount: delta });
+    save(); closeSheet(); render(); toast('Balance updated');
+  },
+  'check-bank': () => openSheet('check', { bal: hysaTotal(), diff: 0 }),
+  'check-save': () => {
+    const bal = toCents($('#c-bal').value); const diff = bal - hysaTotal();
+    if (!diff) { closeSheet(); render(); return toast('✓ Your HYSA matches your bank'); }
+    const b = bucketById($('#c-bucket').value); b.balance += diff; logEntry({ acct: 'hysa', kind: 'check', bucketId: b.id, amount: diff, note: 'Matched to bank' });
+    save(); closeSheet(); render(); toast(`${b.name} ${diff > 0 ? '+' : ''}${money(diff)} · matches your bank now`);
+  },
+  'bucket': (el) => openSheet('bucket', { id: el.dataset.id }),
+  'bucket-add': () => { const name = ($('#new-bucket').value || '').trim(); if (!name) return;
+    if (buckets().some((b) => b.name.toLowerCase() === name.toLowerCase())) return toast('Already there');
+    S.hysa.buckets.push({ id: uid(), name, color: PALETTE[S.hysa.buckets.length % PALETTE.length], balance: 0, general: false }); save(); renderSheet(); },
+  'bucket-del': async (el) => { const b = bucketById(el.dataset.id);
+    if (b.balance !== 0) return ask({ title: b.name + ' isn’t empty', msg: 'Move its ' + money(b.balance) + ' to another bucket first (Savings › Move).', ok: 'OK', cancel: '' });
+    if (!(await ask({ title: 'Remove ' + b.name + '?', msg: 'Lines that sweep into it will go to ' + generalBucket().name + ' instead.', ok: 'Remove', danger: true }))) return;
+    S.hysa.buckets = S.hysa.buckets.filter((x) => x.id !== b.id);
+    for (const k of Object.keys(S.sweep)) if (S.sweep[k] === b.id) delete S.sweep[k];
+    if (S.hysa.interestTo === b.id) S.hysa.interestTo = generalBucket().id;
+    save(); renderSheet(); },
+
+  /* close-out */
+  'close-start': () => { const m = dueMonth(); if (!m) return; ui.close = { m, step: 1 }; render(); window.scrollTo(0, 0); },
+  'close-exit': () => { ui.close = null; render(); window.scrollTo(0, 0); },
+  'close-step': (el) => { ui.close.step = Number(el.dataset.n); render(); window.scrollTo(0, 0); },
+  'close-add': (el) => {
+    const preset = { date: lastDayOf(ui.close.m) };
+    if (el.dataset.cat) { preset.catId = el.dataset.cat; preset.subId = el.dataset.id; }
+    openSheet('add', { d: newDraft('expense', preset) });
+  },
+  'close-approve': () => closeApprove()
 };
 function refresh() { if (ui.sheet) renderSheet(); else render(); }
 
+/* restore: file picked */
+$('#restore-file').addEventListener('change', async (e) => {
+  const f = e.target.files && e.target.files[0]; if (!f) return;
+  try {
+    const text = await f.text(); const j = JSON.parse(text);
+    if (j.app !== 'LaMonnaie' || !j.data) throw new Error();
+    openSheet('pin', { stage: 'restore', pin: '', bad: false, title: 'Restore', purpose: 'restore', text, created: j.created });
+  } catch (err) { ask({ title: 'Not a LaMonnaie backup', msg: 'Pick the file named “LaMonnaie backup …”.', ok: 'OK', cancel: '' }); }
+});
+
 /* inputs that update without re-rendering (keeps the keyboard open) */
 function sizeAmount(el) { el.style.width = Math.max(1, (el.value || el.placeholder || '0').length) + 0.4 + 'ch'; }
+function cleanMoney(el) { const v = el.value.replace(/[^0-9.]/g, ''); const parts = v.split('.'); const out = parts[0] + (parts.length > 1 ? '.' + parts.slice(1).join('').slice(0, 2) : ''); if (out !== el.value) el.value = out; }
 function onInput(el) {
+  if (el.inputMode === 'decimal') cleanMoney(el);
   const k = el.dataset.in;
-  if (k === 'd-amount') { const v = el.value.replace(/[^0-9.]/g, ''); const parts = v.split('.'); el.value = parts[0] + (parts.length > 1 ? '.' + parts[1].slice(0, 2) : ''); ui.sheet.d.amount = el.value; sizeAmount(el); }
+  if (k === 'd-amount') { ui.sheet.d.amount = el.value; sizeAmount(el); }
   else if (k === 'd-date') ui.sheet.d.date = el.value;
   else if (k === 'd-note') ui.sheet.d.note = el.value;
   else if (k === 'budget') {
     const s = subById(catById(el.dataset.cat), el.dataset.id); s.budget = toCents(el.value); save();
-    const t = $('#budget-total'); if (t) t.textContent = money(activeCats().reduce((a, c) => a + c.subs.filter((x) => x.on).reduce((b, x) => b + x.budget, 0), 0));
+    const t = $('#budget-total'); if (t) t.textContent = money(budgetTotal());
     return;
-  }
+  } else if (k === 'bucket-start') {
+    const b = bucketById(el.dataset.id); b.balance = toCents(el.value); save();
+    const t = $('#hysa-total'); if (t) t.textContent = money(hysaTotal());
+    return;
+  } else if (k === 'bucket-name') { const b = bucketById(el.dataset.id); const v = el.value.trim(); if (v) { b.name = v; save(); } return; }
+  else if (k === 'interest-to') { S.hysa.interestTo = el.value; save(); return; }
+  else if (k === 'sweep') { const gen = generalBucket(); if (el.value === gen.id) delete S.sweep[el.dataset.id]; else S.sweep[el.dataset.id] = el.value; save(); return; }
+  else if (k === 'check') { const d = toCents(el.value) - hysaTotal(); ui.sheet.bal = toCents(el.value); ui.sheet.diff = d; const p = $('#c-diff'); if (p) p.textContent = diffText(d); return; }
   if (ui.sheet && ui.sheet.kind === 'add') {
     const d = ui.sheet.d; const cat = catById(d.catId);
     const can = toCents(d.amount) > 0 && (d.type === 'income' || (cat && subById(cat, d.subId)));
@@ -769,25 +1205,30 @@ document.addEventListener('click', (e) => {
   const fn = A[el.dataset.act]; if (fn) { e.preventDefault(); fn(el, e); }
 });
 document.addEventListener('input', (e) => { if (e.target.dataset && e.target.dataset.in) onInput(e.target); });
+document.addEventListener('change', (e) => { if (e.target.tagName === 'SELECT' && e.target.dataset.in) onInput(e.target); });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && e.target.id === 'd-new') { e.preventDefault(); A['d-new-save'](); }
   if (e.key === 'Enter' && e.target.id && e.target.id.startsWith('new-sub-')) { e.preventDefault(); A['sub-add']({ dataset: { cat: e.target.id.slice(8) } }); }
   if (e.key === 'Enter' && e.target.id === 'new-cat') { e.preventDefault(); A['cat-add'](); }
+  if (e.key === 'Enter' && e.target.id === 'new-bucket') { e.preventDefault(); A['bucket-add'](); }
+  if (e.key === 'Escape' && ui.sheet) { closeSheet(); render(); }
   if (!ui.unlocked && S.setupDone && !ui.sheet && /^[0-9]$/.test(e.key)) lockKey(e.key);
-  if (!ui.unlocked && S.setupDone && e.key === 'Backspace') lockKey('del');
+  if (!ui.unlocked && S.setupDone && !ui.sheet && e.key === 'Backspace') lockKey('del');
 });
 
 /* lock again after the app has been in the background for a while */
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden) ui.hiddenAt = Date.now();
-  else if (ui.unlocked && ui.hiddenAt && Date.now() - ui.hiddenAt > LOCK_AFTER_MS) { ui.unlocked = false; if (ui.sheet) { ui.sheet = null; $('#sheet-root').innerHTML = ''; } render(); }
-  else if (ui.unlocked) { const n = postPaychecks(); if (n) { render(); toast('Paycheck added'); } }
+  if (document.hidden) { ui.hiddenAt = Date.now(); return; }
+  if (ui.unlocked && ui.hiddenAt && Date.now() - ui.hiddenAt > LOCK_AFTER_MS) {
+    ui.unlocked = false; ui.sheet = null; $('#sheet-root').innerHTML = ''; $('#alert-root').innerHTML = ''; render();
+  } else if (ui.unlocked) { const n = postPaychecks(); if (n || dueMonth()) render(); if (n) toast('Paycheck added'); }
 });
-window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').addEventListener && window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', render);
+if (window.matchMedia) { const mq = window.matchMedia('(prefers-color-scheme: dark)'); mq.addEventListener && mq.addEventListener('change', () => applyTheme()); }
 
 /* ---------- start ---------- */
 load();
-faceIdAvailable().then((ok) => { faceOk = ok; render(); });
 render();
+faceIdAvailable().then((ok) => { faceOk = ok; if (!S.setupDone || !ui.unlocked) render(); });
 if ('serviceWorker' in navigator && location.hostname.endsWith('github.io')) navigator.serviceWorker.register('sw.js').catch(() => {});
+window.__lm = { get S() { return S; }, closeCalc, dueMonth };
 })();
