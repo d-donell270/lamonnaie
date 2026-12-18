@@ -3,7 +3,7 @@
 'use strict';
 
 const STORE_KEY = 'lamonnaie.v1';
-const VERSION = '1.4';
+const VERSION = '1.5';
 const LOCK_AFTER_MS = 60 * 1000;
 
 /* ---------- helpers ---------- */
@@ -127,7 +127,11 @@ const activeCats = () => S.cats.filter((c) => c.on);
 const subBudget = (sub, m) => sub.budget + ((S.adj[m] && S.adj[m][sub.id]) || 0);
 const spentIn = (m, pred) => S.txns.reduce((t, x) => (x.type === 'expense' && monthOf(x.date) === m && pred(x) ? t + x.amount : t), 0);
 const incomeIn = (m) => S.txns.reduce((t, x) => (x.type === 'income' && monthOf(x.date) === m ? t + x.amount : t), 0);
-const paidTxn = (subId, m) => S.txns.find((x) => x.type === 'expense' && x.subId === subId && x.paid && monthOf(x.date) === m);
+const paidList = (subId, m) => S.txns.filter((x) => x.type === 'expense' && x.subId === subId && !x.unpaid && monthOf(x.date) === m);
+const paidTxn = (subId, m) => { const l = paidList(subId, m); return l.length === 1 ? l[0] : null; };
+const unpaidTxns = (subId, m) => S.txns.filter((x) => x.type === 'expense' && x.unpaid && x.subId === subId && monthOf(x.date) === m);
+const allUnpaid = (m) => S.txns.filter((x) => x.type === 'expense' && x.unpaid && (!m || monthOf(x.date) === m)).sort((a, b) => (a.date < b.date ? -1 : 1));
+const paidSpentIn = (m) => S.txns.reduce((t, x) => (x.type === 'expense' && !x.unpaid && monthOf(x.date) === m ? t + x.amount : t), 0);
 const budgetTotal = () => activeCats().reduce((t, c) => t + c.subs.filter((s) => s.on).reduce((a, s) => a + s.budget, 0), 0);
 function catSummary(cat, m) {
   const subs = cat.subs.filter((s) => (cat.on && s.on) || spentIn(m, (x) => x.subId === s.id) > 0);
@@ -595,6 +599,7 @@ function renderTab() {
   return renderHome();
 }
 
+const subName = (x) => { const [c, sb] = findSub(x.subId); return sb ? sb.name : 'Expense'; };
 function txnRow(x) {
   if (x.type === 'income') {
     return `<button class="list-row" data-act="edit" data-id="${x.id}" style="padding-left:0;padding-right:0">
@@ -605,8 +610,8 @@ function txnRow(x) {
   const c = catById(x.catId), s = subById(c, x.subId);
   return `<button class="list-row" data-act="edit" data-id="${x.id}" style="padding-left:0;padding-right:0">
     <span class="txn-icon" style="color:${c ? c.color : 'var(--sub)'}">${esc((c ? c.name : '?').charAt(0))}</span>
-    <span class="grow"><span style="display:block;font-size:15px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.note || (s ? s.name : 'Expense'))}${x.paid ? ' <span class="pill" style="color:var(--green)">Paid</span>' : ''}</span><span class="small sub">${esc(c ? c.name : 'Deleted')}${s ? ' · ' + esc(s.name) : ''} · ${niceDate(x.date)}</span></span>
-    <span class="num" style="font-weight:600">${money(-x.amount)}</span></button>`;
+    <span class="grow"><span style="display:block;font-size:15px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(x.note || (s ? s.name : 'Expense'))}${x.unpaid ? ' <span class="pill" style="color:var(--orange)">Not paid</span>' : ''}</span><span class="small sub">${esc(c ? c.name : 'Deleted')}${s ? ' · ' + esc(s.name) : ''} · ${niceDate(x.date)}</span></span>
+    <span class="num" style="font-weight:600;${x.unpaid ? 'color:var(--orange)' : ''}">${money(-x.amount)}</span></button>`;
 }
 const sortTxns = (a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : (b.at || 0) - (a.at || 0));
 
@@ -614,7 +619,8 @@ function renderHome() {
   const m = monthOf(today()); const sum = monthSummary(m);
   const pct = sum.budget ? Math.min(100, Math.round(sum.spent / sum.budget * 100)) : 0;
   const np = nextPayday(); const due = dueMonth(); const pending = pendingPaydays();
-  const earned = earnedIn(m); const have = earned - sum.spent; const held = heldFor(m);
+  const earned = earnedIn(m); const paidOut = paidSpentIn(m); const have = earned - paidOut; const held = heldFor(m);
+  const dues = allUnpaid(m); const dueTotal = dues.reduce((t, x) => t + x.amount, 0);
   const recent = S.txns.slice().sort(sortTxns).slice(0, 8);
   const hour = new Date().getHours();
   const hello = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
@@ -624,11 +630,14 @@ function renderHome() {
     <section class="card rise">
       <p class="sub">You have this month</p>
       <p class="big num" style="margin:4px 0 14px;color:${have < 0 ? 'var(--red)' : 'inherit'}" data-count="${have}">${money(have)}</p>
-      <div class="bar thick"><span class="bar-fill" style="width:${earned ? Math.min(100, Math.round(sum.spent / earned * 100)) : (sum.spent ? 100 : 0)}%;background:${have < 0 ? 'var(--red)' : 'var(--accent)'}"></span></div>
+      <div class="bar thick" style="display:flex"><span class="bar-fill" style="width:${earned ? Math.min(100, Math.round(paidOut / earned * 100)) : (paidOut ? 100 : 0)}%;background:${have < 0 ? 'var(--red)' : 'var(--accent)'}"></span>${dueTotal && earned ? `<span class="bar-fill" style="width:${Math.max(0, Math.min(100 - Math.round(paidOut / earned * 100), Math.round(dueTotal / earned * 100)))}%;background:var(--orange);opacity:.55;border-radius:0"></span>` : ''}</div>
       <div class="grid2" style="margin-top:12px;gap:8px">
         <div><p class="small sub">Earned so far</p><p class="num" style="font-size:17px;font-weight:600;color:var(--green)">${money(earned)}</p></div>
-        <div style="text-align:right"><p class="small sub">Spent</p><p class="num" style="font-size:17px;font-weight:600">${money(sum.spent)}</p></div>
+        <div style="text-align:right"><p class="small sub">Paid out</p><p class="num" style="font-size:17px;font-weight:600">${money(paidOut)}</p></div>
       </div>
+      ${dueTotal ? `<button class="sub-row" data-act="tab" data-id="budget" style="margin-top:12px;padding:10px 12px;border-radius:12px;background:var(--warn-bg);display:block">
+        <span class="between" style="font-size:14px"><span style="color:var(--orange);font-weight:700">Still to pay</span><b class="num" style="color:var(--orange)">${money(dueTotal)}</b></span>
+        <span class="small" style="display:block;margin-top:3px;color:var(--text)">${dues.length === 1 ? esc(subName(dues[0])) : dues.length + ' bills'} not paid yet · after bills you’ll have <b class="num">${money(have - dueTotal)}</b></span></button>` : ''}
       ${held.total ? `<p class="small" style="margin-top:12px;padding:10px 12px;border-radius:12px;background:var(--soft);line-height:1.4">Set aside <b class="num">${money(held.total)}</b> for ${monthName(held.next)}: it’s from your ${held.list.map((h) => parseYmd(h.t.payday).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })).join(' & ')} paycheck but covers ${monthName(held.next)} days. It’s not counted above.</p>` : ''}
       <button class="sub-row between" data-act="tab" data-id="budget" style="margin-top:12px;padding-top:10px;border-top:0.5px solid var(--line)"><span class="small sub">Budget: ${money(sum.budget, { whole: true })} · <span style="color:${sum.left < 0 ? 'var(--red)' : 'var(--sub)'}">${sum.left < 0 ? money(-sum.left, { whole: true }) + ' over' : money(sum.left, { whole: true }) + ' left'}</span></span><span class="small" style="color:var(--link);font-weight:500">Budget ›</span></button>
     </section>
@@ -675,7 +684,7 @@ function renderBudget() {
       <div><p class="small sub">Spent</p><p class="num" style="font-size:17px;font-weight:700;margin-top:2px">${money(sum.spent, { whole: true })}</p></div>
       <div><p class="small sub">Left</p><p class="num" style="font-size:17px;font-weight:700;margin-top:2px;color:${sum.left < 0 ? 'var(--red)' : 'var(--green)'}">${money(sum.left, { whole: true })}</p></div>
     </div>
-    <p class="small sub" style="margin:0 4px">${closed ? `${monthName(m)} is closed out: ${money(S.closes[m].total)} went to your HYSA.` : 'Open a category, then tap ○ to mark a line paid. Tap a name to see its expenses.'}</p>
+    <p class="small sub" style="margin:0 4px">${closed ? `${monthName(m)} is closed out: ${money(S.closes[m].total)} went to your HYSA.` : 'Open a category. ○ not paid · <span style="color:var(--orange)">◌</span> due · <span style="color:var(--green)">✓</span> paid. Tap any line to mark it paid.'}</p>
     ${sum.cats.map((c) => { const open = !!ui.open[c.cat.id]; const p = c.budget ? Math.min(100, Math.round(c.spent / c.budget * 100)) : (c.spent ? 100 : 0); const over = c.left < 0;
       return `<section class="card tight rise">
         <button data-act="toggle-cat" data-id="${c.cat.id}" aria-expanded="${open}" style="width:100%;border:0;background:none;text-align:left;padding:16px;display:flex;flex-direction:column;gap:10px">
@@ -686,10 +695,10 @@ function renderBudget() {
         </button>
         ${open ? `<div style="padding:0 16px 8px;animation:fade .3s both">
           <div class="btable chk head"><span aria-hidden="true"></span><span>Item</span><span class="r">Budget</span><span class="r">Spent</span><span class="r">Left</span></div>
-          ${c.rows.map((r) => { const a = (S.adj[m] && S.adj[m][r.sub.id]) || 0; const pt = paidTxn(r.sub.id, m);
+          ${c.rows.map((r) => { const a = (S.adj[m] && S.adj[m][r.sub.id]) || 0; const pl = paidList(r.sub.id, m); const pt = pl.length; const ptAmt = pl.reduce((t, x) => t + x.amount, 0); const due = unpaidTxns(r.sub.id, m); const dueAmt = due.reduce((t, x) => t + x.amount, 0);
             return `<div class="btable chk">
-            <button class="paid-check ${pt ? 'on' : ''}" data-act="paybill" data-id="${r.sub.id}" role="checkbox" aria-checked="${!!pt}" aria-label="${esc(r.sub.name)} paid">${pt ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>' : ''}</button>
-            <button class="sub-row" data-act="sub-txns" data-id="${r.sub.id}" style="font-weight:500;font-size:14px;padding:4px 0">${esc(r.sub.name)}${pt ? `<span class="small" style="display:block;color:var(--green);font-weight:500">Paid ${money(pt.amount, { whole: true })}</span>` : ''}${a ? `<span class="small" style="display:block;color:var(--red);font-weight:400">${money(a)} from last month</span>` : ''}</button>
+            <button class="paid-check ${due.length ? 'due' : pt ? 'on' : ''}" data-act="paybill" data-id="${r.sub.id}" role="checkbox" aria-checked="${due.length ? 'mixed' : !!pt}" aria-label="${esc(r.sub.name)} ${due.length ? 'not paid yet' : 'paid'}">${due.length ? '' : pt ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>' : ''}</button>
+            <button class="sub-row" data-act="paybill" data-id="${r.sub.id}" style="font-weight:500;font-size:14px;padding:4px 0">${esc(r.sub.name)}${dueAmt ? `<span class="small" style="display:block;color:var(--orange);font-weight:600">Due ${money(dueAmt)}</span>` : ''}${pt ? `<span class="small" style="display:block;color:var(--green);font-weight:500">Paid ${money(ptAmt, { whole: true })}${pt > 1 ? ' · ' + pt + ' payments' : ''}</span>` : ''}${a ? `<span class="small" style="display:block;color:var(--red);font-weight:400">${money(a)} from last month</span>` : ''}</button>
             <span class="r sub num">${money(r.budget, { whole: true })}</span><span class="r sub num">${money(r.spent, { whole: true })}</span>
             <span class="r num" style="font-weight:600;color:${r.left < 0 ? 'var(--red)' : 'var(--text)'}">${money(r.left, { whole: true })}</span></div>`; }).join('')}
         </div>` : ''}
@@ -800,6 +809,7 @@ function renderClose() {
         <button class="chip" data-act="close-add" data-cat="${row.cat.id}" data-id="${row.sub.id}" style="color:var(--link);font-weight:600">Add</button></div>`).join('')}</section>
         <p class="small sub" style="margin:0 4px">If you didn’t spend on these, that’s fine: their budget becomes leftover.</p>`
       : `<section class="card rise"><p style="font-size:15px">Every budgeted line has something logged this month.</p></section>`}
+      ${(() => { const un = allUnpaid(m); return un.length ? `<section class="card tight rise"><p class="small" style="font-weight:700;color:var(--orange);padding:14px 16px 4px">Still not paid</p>${un.map((x) => `<div class="list-row"><span class="grow"><span style="display:block;font-size:16px;font-weight:600">${esc(subName(x))}</span><span class="small sub">Due ${niceDate(x.date)} · counts against the budget either way</span></span><span class="num" style="font-weight:600;color:var(--orange)">${money(x.amount)}</span><button class="chip" data-act="mark-paid" data-id="${x.id}" style="color:var(--green);font-weight:600">Paid</button></div>`).join('')}</section>` : ''; })()}
       <button class="chip new" data-act="close-add" style="align-self:flex-start">＋ Add something else</button>
       <div style="flex:1"></div>
       <button class="btn" data-act="close-step" data-n="2">Everything’s recorded</button>`;
@@ -896,18 +906,19 @@ SHEETS.add = () => {
     <div style="text-align:center"><label for="d-amount" class="small sub">Amount</label>
       <div class="money-input" style="color:${income ? 'var(--green)' : 'var(--text)'}"><span>$</span><input id="d-amount" class="num" inputmode="decimal" placeholder="0" value="${esc(d.amount)}" data-in="d-amount" ${d.editId ? '' : 'data-autofocus'} autocomplete="off"></div></div>
     <div class="card" style="padding:16px 0 16px 16px">${picker}</div>
+    ${income ? '' : `<div class="seg" role="radiogroup" aria-label="Paid status"><button class="${d.unpaid ? '' : 'on'}" data-act="d-paid" data-id="paid" role="radio" aria-checked="${!d.unpaid}">✓ Paid</button><button class="${d.unpaid ? 'on' : ''}" data-act="d-paid" data-id="due" role="radio" aria-checked="${!!d.unpaid}" style="${d.unpaid ? 'color:var(--orange)' : ''}">Not paid yet</button></div>`}
     <div class="card tight">
-      <label class="list-row"><span class="grow">Date</span><input type="date" class="input" style="width:auto;height:38px;background:var(--soft);border:0" value="${esc(d.date)}" data-in="d-date"></label>
+      <label class="list-row"><span class="grow">${income || !d.unpaid ? 'Date' : 'Due date'}</span><input type="date" class="input" style="width:auto;height:38px;background:var(--soft);border:0" value="${esc(d.date)}" data-in="d-date"></label>
       <label class="list-row"><span>Note</span><input class="grow" placeholder="Optional (store, what for)" value="${esc(d.note)}" data-in="d-note" style="border:0;background:transparent;font:inherit;font-size:16px;text-align:right;color:var(--text);min-width:0"></label>
     </div>
-    <button class="btn" data-act="d-save" id="d-save" ${can ? '' : 'disabled'}>${d.editId ? 'Save changes' : (income ? 'Save income' : 'Save expense')}</button>`;
+    <button class="btn" data-act="d-save" id="d-save" ${can ? '' : 'disabled'}>${d.editId ? 'Save changes' : (income ? 'Save income' : d.unpaid ? 'Save as due' : 'Save expense')}</button>`;
 };
 function saveDraft() {
-  const d = ui.sheet.d; const amount = toCents(d.amount);
+  const d = ui.sheet.d; const amount = toCents(d.amount); const old0 = d.editId && S.txns.find((t) => t.id === d.editId);
   if (amount <= 0) return toast('Enter an amount');
   const x = d.type === 'income'
     ? { type: 'income', amount, source: d.source, date: d.date || today(), note: d.note.trim() }
-    : { type: 'expense', amount, catId: d.catId, subId: d.subId, date: d.date || today(), note: d.note.trim() };
+    : { type: 'expense', amount, catId: d.catId, subId: d.subId, date: d.date || today(), note: d.note.trim(), unpaid: !!d.unpaid, paid: !d.unpaid && !!(old0 && old0.paid) };
   if (x.type === 'expense' && !(catById(x.catId) && subById(catById(x.catId), x.subId))) return toast('Pick a subcategory');
   const old = d.editId && S.txns.find((t) => t.id === d.editId);
   if (old) Object.assign(old, x, { auto: false }); else S.txns.push({ id: uid(), at: Date.now(), ...x });
@@ -916,22 +927,29 @@ function saveDraft() {
   if (closedMonth) return toast(`Saved. ${monthName(monthOf(x.date))} is already closed out, so its sweep won’t change.`);
   if (x.type === 'income') toast(`Added ${money(amount, { sign: true })} income`);
   else { const c = catById(x.catId); const s = subById(c, x.subId); const mm = monthOf(x.date); const left = subBudget(s, mm) - spentIn(mm, (t) => t.subId === s.id);
-    toast(`${money(amount)} · ${s.name}: ${left < 0 ? money(-left) + ' over' : money(left) + ' left'}`); }
+    toast(`${x.unpaid ? 'Due ' : ''}${money(amount)} · ${s.name}: ${left < 0 ? money(-left) + ' over' : money(left) + ' left'}`); }
 }
 
 SHEETS.paybill = () => {
-  const sh = ui.sheet; const [c, sub] = findSub(sh.subId); const m = sh.m; const pt = paidTxn(sh.subId, m);
-  const b = subBudget(sub, m); const spentOther = spentIn(m, (x) => x.subId === sub.id && (!pt || x.id !== pt.id));
-  const suggest = pt ? pt.amount : Math.max(0, b - spentOther) || b;
-  return `${sheetHead(pt ? 'Paid' : 'Mark as paid', 'Cancel', '<button class="link-btn" data-act="paybill-save" style="font-weight:600">Save</button>')}
-    <div style="text-align:center"><p class="small sub">${esc(c.name)} · ${monthName(m)}</p><h2 class="title" style="font-size:26px;margin-top:2px">${esc(sub.name)}</h2></div>
+  const sh = ui.sheet; const [c, sub] = findSub(sh.subId); const m = sh.m; const pt = paidTxn(sh.subId, m); const due = unpaidTxns(sh.subId, m);
+  const b = subBudget(sub, m);
+  const dueAmt = due.reduce((t, x) => t + x.amount, 0);
+  const spentOther = spentIn(m, (x) => x.subId === sub.id && (!pt || x.id !== pt.id) && !x.unpaid);
+  const mode = due.length ? 'due' : pt ? 'paid' : 'new'; const several = paidList(sh.subId, m).length > 1;
+  const suggest = mode === 'due' ? dueAmt : pt ? pt.amount : Math.max(0, b - spentOther) || b;
+  const date = mode === 'paid' ? pt.date : (m === monthOf(today()) ? today() : m < monthOf(today()) ? lastDayOf(m) : m + '-01');
+  return `${sheetHead(mode === 'paid' ? 'Paid' : 'Mark as paid', 'Cancel', '<button class="link-btn" data-act="paybill-save" style="font-weight:600">Save</button>')}
+    <div style="text-align:center"><p class="small sub">${esc(c.name)} · ${monthName(m)}</p><h2 class="title" style="font-size:26px;margin-top:2px">${esc(sub.name)}</h2>
+      ${several ? `<p class="small" style="color:var(--green);font-weight:600;margin-top:4px">${paidList(sh.subId, m).length} payments so far · ${money(paidList(sh.subId, m).reduce((t, x) => t + x.amount, 0))} · add another</p>` : ''}
+      ${mode === 'due' ? `<p class="small" style="color:var(--orange);font-weight:600;margin-top:4px">${due.length > 1 ? due.length + ' bills not paid yet' : 'Not paid yet'} · ${money(dueAmt)}</p>` : ''}</div>
     <div class="card" style="display:flex;flex-direction:column;gap:14px">
-      <label class="field">Amount paid${moneyField('id="pb-amt" data-autofocus', suggest)}</label>
-      <label class="field">Date<input class="input" id="pb-date" type="date" value="${esc(pt ? pt.date : (m === monthOf(today()) ? today() : m < monthOf(today()) ? lastDayOf(m) : m + '-01'))}"></label>
-      <p class="small sub">Budget ${money(b)}${spentOther ? ' · other spending ' + money(spentOther) : ''}. Saving records this as an expense.</p>
+      <label class="field">Amount paid${moneyField('id="pb-amt" data-autofocus' + (due.length > 1 ? ' disabled' : ''), suggest)}</label>
+      <label class="field">Date paid<input class="input" id="pb-date" type="date" value="${esc(date)}"></label>
+      <p class="small sub">Budget ${money(b)}${spentOther ? ' · other spending ' + money(spentOther) : ''}. ${mode === 'due' ? 'Saving marks it paid.' : 'Saving records this as an expense.'}</p>
     </div>
-    <button class="btn" data-act="paybill-save">${pt ? 'Save changes' : 'Mark paid'}</button>
-    ${pt ? '<button class="link-btn" data-act="paybill-undo" style="align-self:center;color:var(--red)">Mark as not paid</button>' : ''}`;
+    <button class="btn" data-act="paybill-save">${mode === 'paid' ? 'Save changes' : 'Mark paid'}</button>
+    ${mode === 'paid' ? '<button class="link-btn" data-act="paybill-undo" style="align-self:center;color:var(--red)">Mark as not paid</button>' : ''}
+    ${mode === 'new' ? '<button class="link-btn" data-act="paybill-due" style="align-self:center">It’s due, not paid yet</button>' : ''}`;
 };
 SHEETS.name = () => `${sheetHead('Your name', 'Cancel', '<button class="link-btn" data-act="name-save" style="font-weight:600">Save</button>')}
     <label class="field">Name<input class="input" id="f-name" value="${esc(S.profile.name)}" data-autofocus></label>`;
@@ -1061,7 +1079,7 @@ const A = {
   'edit': (el) => { const x = S.txns.find((t) => t.id === el.dataset.id); if (!x) return;
     if (isPaycheck(x)) return openSheet('payday', { payday: x.payday, editId: x.id });
     const d = { ...newDraft(x.type), type: x.type, amount: centsToInput(x.amount), date: x.date, note: x.note || '', editId: x.id };
-    if (x.type === 'income') d.source = x.source || 'Other'; else { d.catId = x.catId; d.subId = x.subId; }
+    if (x.type === 'income') d.source = x.source || 'Other'; else { d.catId = x.catId; d.subId = x.subId; d.unpaid = !!x.unpaid; }
     openSheet('add', { d }); },
   'sheet-close': () => { if (ui.sheet && ui.sheet.kind === 'payday' && !ui.sheet.editId) paydaySnoozed = true; closeSheet(); render(); },
   'open-cat': (el) => { ui.tab = 'budget'; ui.budgetMonth = monthOf(today()); ui.open[el.dataset.id] = true; render(); window.scrollTo(0, 0); },
@@ -1069,13 +1087,15 @@ const A = {
   'month': (el) => { ui.budgetMonth = shiftMonth(ui.budgetMonth, Number(el.dataset.n)); render(); },
   'sub-txns': (el) => openSheet('subtx', { subId: el.dataset.id }),
   'paybill': (el) => openSheet('paybill', { subId: el.dataset.id, m: ui.budgetMonth }),
-  'paybill-save': () => {
-    const sh = ui.sheet; const amt = toCents($('#pb-amt').value); if (amt <= 0) return toast('Enter the amount');
-    const [c, sub] = findSub(sh.subId); const date = $('#pb-date').value || today(); const pt = paidTxn(sh.subId, sh.m);
-    if (pt) Object.assign(pt, { amount: amt, date }); else S.txns.push({ id: uid(), at: Date.now(), type: 'expense', amount: amt, catId: c.id, subId: sub.id, date, note: '', paid: true });
-    save(); closeSheet(); render(); toast(`${sub.name} paid · ${money(amt)}`);
+  'paybill-save': () => paybillSave(false),
+  'paybill-due': () => paybillSave(true),
+  'paybill-undo': async () => {
+    const sh = ui.sheet; const pt = paidTxn(sh.subId, sh.m); if (!pt) return;
+    const keep = await ask({ title: 'Mark as not paid', msg: 'Keep it as a bill that’s still due, or remove the expense?', ok: 'Keep as due', cancel: 'Remove' });
+    if (keep) { pt.unpaid = true; pt.paid = false; } else S.txns = S.txns.filter((x) => x.id !== pt.id);
+    save(); closeSheet(); render(); toast(keep ? 'Marked as due' : 'Removed');
   },
-  'paybill-undo': () => { const sh = ui.sheet; const pt = paidTxn(sh.subId, sh.m); if (pt) S.txns = S.txns.filter((x) => x.id !== pt.id); save(); closeSheet(); render(); toast('Marked as not paid'); },
+  'mark-paid': (el) => { const x = S.txns.find((t) => t.id === el.dataset.id); if (!x) return; x.unpaid = false; x.paid = true; x.paidOn = today(); save(); render(); toast(subName(x) + ' paid · ' + money(x.amount)); },
   'goto-budgets': () => openSheet('budgets'),
   'goto-pay': () => A['edit-pay'](),
 
@@ -1083,6 +1103,7 @@ const A = {
   'd-type': (el) => { ui.sheet.d.type = el.dataset.id; renderSheet(); },
   'd-cat': (el) => { const d = ui.sheet.d; d.catId = el.dataset.id; const c = catById(d.catId); const s = c.subs.find((x) => x.on); d.subId = s ? s.id : null; d.newMode = null; renderSheet(); },
   'd-sub': (el) => { ui.sheet.d.subId = el.dataset.id; renderSheet(); },
+  'd-paid': (el) => { ui.sheet.d.unpaid = el.dataset.id === 'due'; renderSheet(); },
   'd-source': (el) => { ui.sheet.d.source = el.dataset.id; renderSheet(); },
   'd-new': (el) => { ui.sheet.d.newMode = el.dataset.id; renderSheet(); },
   'd-new-cancel': () => { ui.sheet.d.newMode = null; renderSheet(); },
@@ -1313,6 +1334,19 @@ const A = {
   },
   'close-approve': () => closeApprove()
 };
+function paybillSave(asDue) {
+  const sh = ui.sheet; const [c, sub] = findSub(sh.subId); const date = $('#pb-date').value || today();
+  const pt = paidTxn(sh.subId, sh.m); const due = unpaidTxns(sh.subId, sh.m); const amt = toCents($('#pb-amt').value);
+  if (due.length && !asDue) {
+    if (due.length === 1) { if (amt <= 0) return toast('Enter the amount'); Object.assign(due[0], { amount: amt, unpaid: false, paid: true, paidOn: date }); }
+    else for (const x of due) Object.assign(x, { unpaid: false, paid: true, paidOn: date });
+    save(); closeSheet(); render(); return toast(`${sub.name} paid · ${money(due.reduce((t, x) => t + x.amount, 0))}`);
+  }
+  if (amt <= 0) return toast('Enter the amount');
+  if (pt && !asDue) Object.assign(pt, { amount: amt, date });
+  else S.txns.push({ id: uid(), at: Date.now(), type: 'expense', amount: amt, catId: c.id, subId: sub.id, date, note: '', paid: !asDue, unpaid: !!asDue });
+  save(); closeSheet(); render(); toast(asDue ? `${sub.name} due · ${money(amt)}` : `${sub.name} paid · ${money(amt)}`);
+}
 function refresh() { if (ui.sheet) renderSheet(); else render(); }
 
 /* restore: file picked */

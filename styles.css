@@ -267,3 +267,6 @@ input[type="date"]::-webkit-date-and-time-value { text-align: left; margin: 0; }
 input[type="date"]::-webkit-calendar-picker-indicator { opacity: .6; }
 .list-row input[type="date"] { width: auto; line-height: 38px; }
 .update-bar { position: fixed; left: 12px; right: 12px; max-width: 536px; margin: 0 auto; bottom: calc(env(safe-area-inset-bottom) + 90px); z-index: 30; border: 0; border-radius: 16px; padding: 14px 16px; font-size: 15px; color: #FFF; background: linear-gradient(160deg, #2D5DAF, #1B4489); box-shadow: 0 10px 26px rgba(30,78,156,0.35); animation: rise .4s cubic-bezier(.2,.8,.2,1) both; text-align: center; }
+.paid-check.due { border-color: var(--orange); border-style: dashed; background: var(--warn-bg); }
+.paid-check.due::after { content: ""; width: 8px; height: 8px; border-radius: 4px; background: var(--orange); }
+.money-field input:disabled { opacity: .6; }
