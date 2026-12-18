@@ -3,7 +3,7 @@
 'use strict';
 
 const STORE_KEY = 'lamonnaie.v1';
-const VERSION = '1.3';
+const VERSION = '1.4';
 const LOCK_AFTER_MS = 60 * 1000;
 
 /* ---------- helpers ---------- */
@@ -685,7 +685,7 @@ function renderBudget() {
           <span class="bar" style="display:block;width:100%;height:6px"><span class="bar-fill" style="width:${p}%;background:${over ? 'var(--red)' : c.cat.color}"></span></span>
         </button>
         ${open ? `<div style="padding:0 16px 8px;animation:fade .3s both">
-          <div class="btable chk head"><span class="sr-only">Paid</span><span>Item</span><span class="r">Budget</span><span class="r">Spent</span><span class="r">Left</span></div>
+          <div class="btable chk head"><span aria-hidden="true"></span><span>Item</span><span class="r">Budget</span><span class="r">Spent</span><span class="r">Left</span></div>
           ${c.rows.map((r) => { const a = (S.adj[m] && S.adj[m][r.sub.id]) || 0; const pt = paidTxn(r.sub.id, m);
             return `<div class="btable chk">
             <button class="paid-check ${pt ? 'on' : ''}" data-act="paybill" data-id="${r.sub.id}" role="checkbox" aria-checked="${!!pt}" aria-label="${esc(r.sub.name)} paid">${pt ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#FFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>' : ''}</button>
