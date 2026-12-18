@@ -3,7 +3,7 @@
 'use strict';
 
 const STORE_KEY = 'lamonnaie.v1';
-const VERSION = '1.2';
+const VERSION = '1.3';
 const LOCK_AFTER_MS = 60 * 1000;
 
 /* ---------- helpers ---------- */
@@ -39,25 +39,25 @@ const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
 const clone = (o) => JSON.parse(JSON.stringify(o));
 
 /* ---------- default data ---------- */
-const PALETTE = ['#0071E3', '#34C759', '#FF9F0A', '#AF52DE', '#5AC8FA', '#FF375F', '#5856D6', '#30B0C7', '#A2845E', '#FFCC00', '#FF6482', '#64D2FF', '#8E8E93', '#636366'];
+const PALETTE = ['#3366CC', '#2FA866', '#E08A12', '#9B51C8', '#3FA7D6', '#D9415F', '#5A57C9', '#2B9BB0', '#A2845E', '#D9AE12', '#DB5C78', '#4BB0DA', '#8E8E93', '#636366'];
 const DEFAULT_CATS = [
-  ['Home', '#0071E3', ['Rent/Mortgage', 'Electric', 'Gas/Heat', 'Water/Sewer', 'Trash', 'Wi-Fi', "Renter's/Home insurance", 'Repairs', 'Furniture', 'Household supplies'], true],
-  ['Food', '#34C759', ['Groceries', 'Eating out', 'Coffee & snacks', 'Delivery'], true],
-  ['Car', '#FF9F0A', ['Car payment', 'Fuel', 'Car insurance', 'Car service', 'Registration', 'Parking & tolls', 'Car wash'], true],
-  ['Girlfriend', '#AF52DE', ['Dates', 'Food & drinks', 'Gifts', 'Birthdays & anniversaries', 'Trips & getaways', 'Shared expenses'], true],
-  ['Transport', '#5AC8FA', ['Rideshare', 'Public transit'], false],
-  ['Phone & Subscriptions', '#5856D6', ['Phone bill', 'Streaming', 'Music', 'Cloud storage', 'Apps', 'Memberships'], true],
-  ['Health', '#FF375F', ['Health insurance', 'Doctor/Dental/Vision', 'Prescriptions', 'Gym'], false],
-  ['Personal', '#30B0C7', ['Clothing', 'Haircuts & grooming', 'Toiletries', 'Laundry'], true],
+  ['Home', '#3366CC', ['Rent/Mortgage', 'Electric', 'Gas/Heat', 'Water/Sewer', 'Trash', 'Wi-Fi', "Renter's/Home insurance", 'Repairs', 'Furniture', 'Household supplies'], true],
+  ['Food', '#2FA866', ['Groceries', 'Eating out', 'Coffee & snacks', 'Delivery'], true],
+  ['Car', '#E08A12', ['Car payment', 'Fuel', 'Car insurance', 'Car service', 'Registration', 'Parking & tolls', 'Car wash'], true],
+  ['Girlfriend', '#9B51C8', ['Dates', 'Food & drinks', 'Gifts', 'Birthdays & anniversaries', 'Trips & getaways', 'Shared expenses'], true],
+  ['Transport', '#3FA7D6', ['Rideshare', 'Public transit'], false],
+  ['Phone & Subscriptions', '#5A57C9', ['Phone bill', 'Streaming', 'Music', 'Cloud storage', 'Apps', 'Memberships'], true],
+  ['Health', '#D9415F', ['Health insurance', 'Doctor/Dental/Vision', 'Prescriptions', 'Gym'], false],
+  ['Personal', '#2B9BB0', ['Clothing', 'Haircuts & grooming', 'Toiletries', 'Laundry'], true],
   ['Debt', '#8E8E93', ['Credit card', 'Student loan', 'Personal loan'], false],
-  ['Fun', '#FFCC00', ['Entertainment', 'Food & drinks', 'Hobbies', 'Travel', 'Events'], true],
-  ['Giving', '#FF6482', ['Gifts', 'Donations/Tithe'], false],
-  ['Education', '#64D2FF', ['Courses', 'Books'], false],
+  ['Fun', '#D9AE12', ['Entertainment', 'Food & drinks', 'Hobbies', 'Travel', 'Events'], true],
+  ['Giving', '#DB5C78', ['Gifts', 'Donations/Tithe'], false],
+  ['Education', '#4BB0DA', ['Courses', 'Books'], false],
   ['Pets', '#A2845E', ['Pet food', 'Vet', 'Pet supplies'], false],
   ['Family', '#636366', ['Childcare', 'School', 'Allowance'], false],
   ['Other', '#636366', ['Bank fees', 'Unexpected'], true]
 ];
-const DEFAULT_BUCKETS = [['Emergency Fund', '#0071E3'], ['General Savings', '#34C759', true], ['Car Reserve', '#FF9F0A'], ['Home Reserve', '#AF52DE'], ['Travel', '#5AC8FA'], ['Medical', '#FF375F'], ['Holidays & Gifts', '#8E8E93']];
+const DEFAULT_BUCKETS = [['Emergency Fund', '#3366CC'], ['General Savings', '#2FA866', true], ['Car Reserve', '#E08A12'], ['Home Reserve', '#9B51C8'], ['Travel', '#3FA7D6'], ['Medical', '#D9415F'], ['Holidays & Gifts', '#8E8E93']];
 /* leftover → bucket defaults: [category, subcategory, bucket] */
 const DEFAULT_SWEEP = [['Car', 'Car service', 'Car Reserve'], ['Home', 'Repairs', 'Home Reserve'], ['Health', 'Doctor/Dental/Vision', 'Medical'], ['Fun', 'Travel', 'Travel'], ['Giving', 'Gifts', 'Holidays & Gifts']];
 const INCOME_SOURCES = ['Paycheck', 'Side job', 'Refund', 'Gift', 'Cash back', 'Other'];
@@ -100,6 +100,9 @@ function migrate(s) {
     if (!s.pay.posted) s.pay.posted = [];
   }
   for (const t of s.txns || []) if (t.type === 'income' && t.source === 'Paycheck' && !t.payday) { t.payday = t.date; t.extra = t.extra || 0; }
+  const RECOLOR = {"#0071E3": "#3366CC", "#34C759": "#2FA866", "#FF9F0A": "#E08A12", "#AF52DE": "#9B51C8", "#5AC8FA": "#3FA7D6", "#FF375F": "#D9415F", "#5856D6": "#5A57C9", "#30B0C7": "#2B9BB0", "#FFCC00": "#D9AE12", "#FF6482": "#DB5C78", "#64D2FF": "#4BB0DA"};
+  for (const c of s.cats || []) if (RECOLOR[c.color]) c.color = RECOLOR[c.color];
+  for (const b of (s.hysa && s.hysa.buckets) || []) if (RECOLOR[b.color]) b.color = RECOLOR[b.color];
   s.v = 3;
   return s;
 }
@@ -766,7 +769,7 @@ function renderSettings() {
     </div></div>
     <div class="rise"><p class="group-label">Money</p><div class="card tight">
       ${row('$', '#1A7F37', 'Paydays', S.pay.anchor ? 'Every other Wed' : 'Set up', 'edit-pay')}
-      ${row('C', '#0071E3', 'Categories', activeCats().length + ' on', 'edit-cats')}
+      ${row('C', '#1E4E9C', 'Categories', activeCats().length + ' on', 'edit-cats')}
       ${row('B', '#B25000', 'Monthly budgets', money(budgetTotal(), { whole: true }), 'edit-budgets')}
     </div></div>
     <div class="rise"><p class="group-label">Savings</p><div class="card tight">
@@ -775,7 +778,7 @@ function renderSettings() {
       ${lastClose ? row('↺', '#636366', 'Undo ' + monthName(S.closedThrough) + ' close-out', '', 'undo-close') : ''}
     </div></div>
     <div class="rise"><p class="group-label">Data</p><div class="card tight">
-      ${row('↑', '#0071E3', 'Back up to Files / iCloud', S.lastBackup ? niceDate(S.lastBackup) : 'Never', 'backup')}
+      ${row('↑', '#1E4E9C', 'Back up to Files / iCloud', S.lastBackup ? niceDate(S.lastBackup) : 'Never', 'backup')}
       ${row('↓', '#636366', 'Restore from a backup', '', 'restore')}
       ${row('!', '#D70015', 'Erase everything', '', 'erase', 'var(--red)')}
     </div></div>

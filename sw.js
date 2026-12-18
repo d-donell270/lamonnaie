@@ -1,7 +1,7 @@
 /* LaMonnaie offline support: keeps the app files on the phone so it opens with no internet. */
-const CACHE = 'lamonnaie-1.2';
+const CACHE = 'lamonnaie-1.3';
 const FILES = ['./', './index.html', './version.json', './styles.css', './app.js', './manifest.webmanifest',
-  './icons/apple-touch-icon.png', './icons/icon-192.png', './icons/icon-512.png'];
+  './icons/apple-touch-icon.png', './icons/icon-192.png', './icons/icon-512.png', './fonts/manrope.woff2'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(FILES)).then(() => self.skipWaiting()));
